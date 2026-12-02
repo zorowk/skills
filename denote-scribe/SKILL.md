@@ -13,23 +13,16 @@ Project-specific requirements and architecture belong in the project repository;
 implementation tasks and progress belong in Org, linked to the relevant documents.
 Capture cross-project knowledge in Denote when the user wants to preserve it.
 
-Invoke the facade with one self-loading expression:
+Invoke via `emacsclient --eval` directly (unsandboxed when sandboxed):
 
 ```elisp
 (progn
   (load-file "<skill-dir>/scripts/denote-scribe.el")
-  (denote-scribe-run REQUEST))
+  (denote-scribe-run '(:operation OP ...)))
 ```
 
-`REQUEST` is `'(:operation OP ...)`; query `'(:operation describe)` or
-`'(:operation describe :target OP)` when parameters are uncertain instead of
-reading implementation source.
-
-Run `emacsclient --eval` directly without shell wrappers so prefix approvals can
-match `emacsclient --eval`. Reaching the live Emacs socket requires unsandboxed
-(escalated) execution when the harness sandboxes commands; treat socket or path
-access errors in a sandbox as permission restrictions rather than a stopped
-server, and report the server unavailable only if the unsandboxed call fails.
+Use `'(:operation describe :target OP)` for schemas instead of reading source.
+Report the server unavailable only if an unsandboxed call fails.
 
 ## Capture and quality
 

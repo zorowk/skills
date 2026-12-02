@@ -21,26 +21,17 @@ write actionable child tasks with acceptance criteria under the selected parent;
 existing explicit authorization is sufficient. Merely discussing possible next
 steps does not authorize creating tasks.
 
-Invoke the facade with one self-loading expression:
+Invoke via `emacsclient --eval` directly (unsandboxed when sandboxed):
 
 ```elisp
 (progn
   (load-file "<skill-dir>/scripts/emacs-gtd-assistant.el")
-  (emacs-gtd-execute REQUEST))
+  (emacs-gtd-execute '(:operation OP ...)))
 ```
 
-`REQUEST` is `'(:operation OP ...)`; query `'(:operation describe :target OP)`
-(or `'(:operation describe)`) when an operation's schema is needed. `get` reads a
-known ID's own entry, nearest project and resource links.
-`create-project` / `configure-project` establish a project directory and links;
-`add-children` writes unscheduled implementation tasks below an explicit parent ID.
-Use the facade for all mutations to managed Org files.
-
-Run `emacsclient --eval` directly without shell wrappers so prefix approvals can
-match `emacsclient --eval`. Reaching the live Emacs socket requires unsandboxed
-(escalated) execution when the harness sandboxes commands; treat socket or path
-access errors in a sandbox as permission restrictions rather than a stopped
-server, and report the server unavailable only if the unsandboxed call fails.
+Use `'(:operation describe :target OP)` for schemas instead of reading source.
+Use the facade for all mutations to managed Org files. Report the server
+unavailable only if an unsandboxed call fails.
 
 Use the task ID selected by the user; resolve an ambiguous title before changing it.
 Keep work within the user's current instruction. Read linked documents as needed;
@@ -53,10 +44,9 @@ mark DONE just because the agent finished a turn; use DONE when the user accepts
 the result or explicitly requests that state. Do not implicitly commit or push.
 
 Store queryable metadata in `:properties`, short handoffs in `:context-notes`,
-and repository/document references in structured `:links`. `set-links` replaces
-that entry's resources: read and preserve existing links when adding one.
-For explicit task-creation requests, use `add` / `add-many`; the request itself
-provides authorization. Link a Denote note only when association is requested.
+and repository/document references in `:links`. For explicit task-creation
+requests, use `add` / `add-many`; the request itself provides authorization.
+Link a Denote note only when association is requested.
 
 For managed-file configuration, data conventions and the project workflow, read
 [references/workflow.org](references/workflow.org).

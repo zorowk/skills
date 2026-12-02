@@ -205,7 +205,8 @@
                          (:include-done boolean))
                  :choices ((:authorization explicit))
                  :effects (:mutated))
-    (set-links :closed t :summary "Replace one resolved task's structured resource links."
+    (set-links :closed t
+               :summary "Replace one resolved task's structured resource links; read and include existing links when adding one."
                :required-one-of (:id :query)
                :required (:authorization) :required-present (:links)
                :optional (:include-done)
