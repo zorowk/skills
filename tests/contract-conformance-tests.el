@@ -352,21 +352,23 @@
                   "denote-scribe/scripts/denote-scribe.el"
                   "git-commit/scripts/ai-git-commit.el"
                   "org-blog-exporter/scripts/org-blog-exporter.el"))
-    (cl-letf (((symbol-function 'skill-runtime-describe)
-               (lambda (&rest _) (error "Stale runtime was used")))
-              ((symbol-function 'skill-git-push)
-               (lambda (&rest _) (error "Stale Git helper was used"))))
-      (skill-tests-load file)
-      (should (plist-get (skill-runtime-describe '((sample :summary "Sample")) 'sample) :request-template))
-      (should-error (skill-runtime-validate-request
-                     '((sample :summary "Sample")) '(:operation sample :operation other))
-                    :type 'skill-runtime-invalid-request)
-      (when (or (string-prefix-p "git-commit/" file)
-                (string-prefix-p "org-blog-exporter/" file))
-        (should (string-match-p "configured upstream" (documentation 'skill-git-push)))))))
+    (let ((skill-loader--loaded-libraries (make-hash-table :test #'eq)))
+      (cl-letf (((symbol-function 'skill-runtime-describe)
+                 (lambda (&rest _) (error "Stale runtime was used")))
+                ((symbol-function 'skill-git-push)
+                 (lambda (&rest _) (error "Stale Git helper was used"))))
+        (skill-tests-load file)
+        (should (plist-get (skill-runtime-describe '((sample :summary "Sample")) 'sample) :request-template))
+        (should-error (skill-runtime-validate-request
+                       '((sample :summary "Sample")) '(:operation sample :operation other))
+                      :type 'skill-runtime-invalid-request)
+        (when (or (string-prefix-p "git-commit/" file)
+                  (string-prefix-p "org-blog-exporter/" file))
+          (should (string-match-p "configured upstream" (documentation 'skill-git-push))))))))
 
 (ert-deftest facade-support-reload-preserves-user-options-and-recovery-state ()
   (let ((saved-column skill-git-message-column)
+        (skill-loader-force-reload t)
         (org-blog-exporter--recoveries '(("existing-token" :stage push))))
     (unwind-protect
         (progn
@@ -375,6 +377,62 @@
           (should (= skill-git-message-column 87))
           (should (equal org-blog-exporter--recoveries '(("existing-token" :stage push)))))
       (setq skill-git-message-column saved-column))))
+
+(ert-deftest facade-loader-caches-unchanged-files-and-reloads-on-change ()
+  (let* ((root (make-temp-file "skill-loader-cache-" t))
+         (first (expand-file-name "first.el" root))
+         (second (expand-file-name "second.el" root))
+         (facade (expand-file-name "facade.el" root))
+         (skill-loader--loaded-libraries (make-hash-table :test #'eq))
+         (skill-loader--loaded-files (make-hash-table :test #'equal))
+         (original-load (symbol-function 'load))
+         (load-count 0)
+         (test-marker 'skill-loader-test--api-version)
+         (test-value 'skill-loader-test--value))
+    (unwind-protect
+        (progn
+          (with-temp-file first
+            (insert "(defconst skill-loader-test--api-version 1)\n"
+                    "(setq skill-loader-test--value 'v1)\n"))
+          (with-temp-file second
+            (insert "(defconst skill-loader-test--api-version 1)\n"
+                    "(setq skill-loader-test--value 'v2)\n"))
+          (with-temp-file facade
+            (insert "(setq skill-loader-test--value 'facade-1)\n"))
+          (cl-letf (((symbol-function 'load)
+                     (lambda (file &rest args)
+                       (setq load-count (1+ load-count))
+                       (apply original-load file args))))
+            (skill-loader-load first test-marker 1)
+            (should (= load-count 1))
+            (should (eq (symbol-value test-value) 'v1))
+            ;; Unchanged file hits cache without reloading.
+            (skill-loader-load first test-marker 1)
+            (should (= load-count 1))
+            ;; Modified content invalidates cache and reloads.
+            (with-temp-file first
+              (insert "(defconst skill-loader-test--api-version 1)\n"
+                      "(setq skill-loader-test--value 'v1-updated)\n"))
+            (skill-loader-load first test-marker 1)
+            (should (= load-count 2))
+            (should (eq (symbol-value test-value) 'v1-updated))
+            ;; Switching to another file for the same API marker reloads.
+            (skill-loader-load second test-marker 1)
+            (should (= load-count 3))
+            (should (eq (symbol-value test-value) 'v2))
+            ;; General file loader caches unchanged facade files and reloads on change.
+            (should (eq (skill-loader-load-file facade) t))
+            (should (= load-count 4))
+            (should-not (skill-loader-load-file facade))
+            (should (= load-count 4))
+            (with-temp-file facade
+              (insert "(setq skill-loader-test--value 'facade-2-changed)\n"))
+            (should (eq (skill-loader-load-file facade) t))
+            (should (= load-count 5))
+            (should (eq (symbol-value test-value) 'facade-2-changed))))
+      (makunbound test-marker)
+      (makunbound test-value)
+      (delete-directory root t))))
 
 (ert-deftest facade-loader-rejects-missing-and-obsolete-api-markers ()
   (let ((file (make-temp-file "skill-old-support-" nil ".el")))
