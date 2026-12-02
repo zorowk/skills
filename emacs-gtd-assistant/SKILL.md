@@ -29,16 +29,18 @@ Invoke the facade with one self-loading expression:
   (emacs-gtd-execute REQUEST))
 ```
 
-Use `describe` for the relevant operation's schema when needed. `get` reads a
+`REQUEST` is `'(:operation OP ...)`; query `'(:operation describe :target OP)`
+(or `'(:operation describe)`) when an operation's schema is needed. `get` reads a
 known ID's own entry, nearest project and resource links.
 `create-project` / `configure-project` establish a project directory and links;
 `add-children` writes unscheduled implementation tasks below an explicit parent ID.
 Use the facade for all mutations to managed Org files.
 
-Run `emacsclient --eval` with `sandbox_permissions: "require_escalated"` on the
-first attempt and request `prefix_rule: ["emacsclient", "--eval"]`. Treat socket
-permission denial as a permission failure; report the server unavailable only if
-the escalated call fails.
+Run `emacsclient --eval` directly without shell wrappers so prefix approvals can
+match `emacsclient --eval`. Reaching the live Emacs socket requires unsandboxed
+(escalated) execution when the harness sandboxes commands; treat socket or path
+access errors in a sandbox as permission restrictions rather than a stopped
+server, and report the server unavailable only if the unsandboxed call fails.
 
 Use the task ID selected by the user; resolve an ambiguous title before changing it.
 Keep work within the user's current instruction. Read linked documents as needed;

@@ -19,10 +19,15 @@ Invoke the facade with one self-loading expression:
   (org-blog-exporter-run REQUEST))
 ```
 
-Run `emacsclient --eval` with `sandbox_permissions: "require_escalated"` on the
-first attempt and request `prefix_rule: ["emacsclient", "--eval"]`. Treat socket
-permission denial as a permission failure; report the server unavailable only if
-the escalated call fails.
+`REQUEST` is `'(:operation OP ...)`; query `'(:operation describe)` or
+`'(:operation describe :target OP)` when parameters are uncertain instead of
+reading implementation source.
+
+Run `emacsclient --eval` directly without shell wrappers so prefix approvals can
+match `emacsclient --eval`. Reaching the live Emacs socket requires unsandboxed
+(escalated) execution when the harness sandboxes commands; treat socket or path
+access errors in a sandbox as permission restrictions rather than a stopped
+server, and report the server unavailable only if the unsandboxed call fails.
 
 `publish` exports configured public Org sources, commits generated site files, and
 pushes the configured upstream. Treat that full external effect as intentional only
