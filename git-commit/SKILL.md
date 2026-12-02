@@ -40,3 +40,12 @@ one truthful rationale does not cover all of them.
 
 Never invent issues, tests, products, or impact. Keep routine validation out of the
 commit narrative unless the user explicitly asks to preserve it in history.
+
+## Emacs-server fallback
+
+When the Emacs server is confirmed unavailable after an unsandboxed `emacsclient`
+call, read-only review and diff inspection may fall back to scoped `git status`
+and `git diff` commands while noting the facade was unavailable. Do not silently
+bypass the facade for `commit` or `amend`; report the server unavailable and
+commit with plain `git` only if the user explicitly asks to proceed without the
+facade.
