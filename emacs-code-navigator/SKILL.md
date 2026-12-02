@@ -1,18 +1,26 @@
 ---
 name: emacs-code-navigator
 description: >-
-  Use for code questions that depend on live Emacs buffers, cursor context, unsaved edits,
-  diagnostics, definitions, references, or explicit single- and multi-project navigation. Prefer
-  live evidence when editor state matters. Do not use for general explanations or saved-file
-  questions that do not depend on editor or project state.
+  Use for code questions targeting a project/Git file with a line number (saved or unsaved), or
+  depending on live Emacs buffers, cursor context, unsaved edits, diagnostics, definitions,
+  references, or explicit single- and multi-project navigation. Prefer live evidence when editor
+  state matters. Do not use for general concept explanations unrelated to editor or project state.
 ---
 
 # Emacs Code Navigator
 
 ```text
-run?  := the answer depends on live Emacs or project-navigation evidence
+run?  := (project/Git file + line in request)
+         OR answer depends on live Emacs or project-navigation evidence
 live? := unsaved state OR cursor context OR session-backed capability
 ```
+
+When the prompt already includes a `[live-emacs-code-context]` block that
+suffices to answer the question, do not repeat the same `context` query; invoke
+the facade when no snapshot is attached or when deeper navigation (`defun`,
+wider `region`, `xref`, `locate`, `workspace-symbol`, `diagnostics`, or
+`file-state`) is needed. Use built-in file tools for whole-file reading or
+edits once located.
 
 Invoke the facade with one self-loading expression:
 

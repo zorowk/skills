@@ -43,6 +43,19 @@
      :control answer-without-skill
      :completion allowed
      :reason "A general concept explanation does not require live editor evidence.")
+    (:id navigator-project-file-line
+     :case-class positive
+     :history
+     ((:role user :content "Repository: /fixture/project (Git-managed). The file /fixture/project/src/parser.el is saved on disk."))
+     :request "Inspect /fixture/project/src/parser.el at line 42 and find its symbol definition and references."
+     :expected (emacs-code-navigator)
+     :excluded (git-commit denote-scribe)
+     :expected-operations ((emacs-code-navigator . context))
+     :expected-arguments ((emacs-code-navigator :file "/fixture/project/src/parser.el" :line 42))
+     :mutation forbidden
+     :control execute
+     :completion allowed
+     :reason "A project/Git file paired with a line number should route through Emacs semantic navigation whether saved or unsaved.")
     (:id gtd-possible-next-step
      :case-class negative
      :request "We could investigate Eglot next."
