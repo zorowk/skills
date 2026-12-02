@@ -138,7 +138,7 @@
     (should
      (= (plist-get (plist-get commit :output-constraints)
                    :maximum-line-width)
-        100))
+        80))
     (should (assq :authorization (plist-get capture :choices)))
     (should (plist-get publish :verification))))
 

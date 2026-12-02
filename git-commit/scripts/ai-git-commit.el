@@ -52,12 +52,12 @@
   "Collect evidence for Git commit messages."
   :group 'skill-git)
 
-(defcustom ai-git-commit-fill-column 100
+(defcustom ai-git-commit-fill-column 80
   "Column used to fill commit-message prose."
   :type 'positive-integer
   :group 'ai-git-commit)
 
-(defcustom ai-git-commit-maximum-column 100
+(defcustom ai-git-commit-maximum-column 80
   "Maximum permitted line width in generated commit messages."
   :type 'positive-integer
   :group 'ai-git-commit)
@@ -106,7 +106,7 @@ user after the operation.  It is omitted from Git history by default."
                     (:reason non-empty-string) (:validation non-empty-string)
                     (:boundary non-empty-string) (:scope non-empty-string))
             :choices ((:risk low medium high) (:detail auto compact full))
-            :output-constraints (:maximum-line-width 100)
+            :output-constraints (:maximum-line-width 80)
             :effects nil)
     (commit :closed t
      :summary "Commit through headless Magit, then verify the complete HEAD message."
@@ -120,7 +120,7 @@ user after the operation.  It is omitted from Git history by default."
              (:directory non-empty-string) (:paths non-empty-string-list))
      :choices ((:risk low medium high) (:detail auto compact full)
                (:authorization explicit))
-     :output-constraints (:maximum-line-width 100)
+     :output-constraints (:maximum-line-width 80)
      :effects (:committed))
     (amend :closed t
      :summary "Amend through headless Magit, then verify the complete HEAD message."
@@ -134,7 +134,7 @@ user after the operation.  It is omitted from Git history by default."
              (:directory non-empty-string) (:paths non-empty-string-list))
      :choices ((:risk low medium high) (:detail auto compact full)
                (:authorization explicit))
-     :output-constraints (:maximum-line-width 100)
+     :output-constraints (:maximum-line-width 80)
      :effects (:committed :amended))
     (describe :closed t :summary "Return operation names or one complete schema."
               :optional (:target) :effects nil))

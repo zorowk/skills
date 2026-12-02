@@ -38,7 +38,7 @@
     (should-not (string-match-p "Domain capabilities" message))
     (should-not (string-match-p skill-git--body-label-regexp message))
     (should (seq-every-p
-             (lambda (line) (<= (string-width line) 100))
+             (lambda (line) (<= (string-width line) 80))
              (split-string message "\n")))))
 
 (ert-deftest git-message-full-preserves-boundary ()

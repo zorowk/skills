@@ -14,7 +14,7 @@ Raise this level when a facade needs a newer validation or execution contract.")
   "Shared Git behavior for local skills."
   :group 'tools)
 
-(defcustom skill-git-message-column 100
+(defcustom skill-git-message-column 80
   "Fill and hard-limit column for generated commit messages."
   :type 'positive-integer
   :group 'skill-git)
