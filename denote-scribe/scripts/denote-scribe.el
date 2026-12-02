@@ -9,6 +9,8 @@
 (require 'subr-x)
 (require 'org)
 (require 'org-element)
+(require 'org-table)
+(require 'ol)
 
 (let ((common (expand-file-name "../../common/scripts/"
                                 (file-name-directory
@@ -40,10 +42,18 @@
   :type 'directory
   :group 'denote-scribe)
 
-(defcustom denote-scribe-fill-column 100
+(defcustom denote-scribe-fill-column 80
   "Column used to fill prose paragraphs in generated Org files."
   :type 'positive-integer
   :group 'denote-scribe)
+
+(defcustom denote-scribe-table-soft-column 120
+  "Soft visible-width column limit reported for Org tables without wrapping."
+  :type 'positive-integer
+  :group 'denote-scribe)
+
+(defvar denote-scribe--last-layout-verification nil
+  "Layout verification plist captured by the latest fill pass.")
 
 (defcustom denote-scribe-linked-gtd-limit 50
   "Maximum GTD backlinks added by one explicitly requested association."
@@ -78,6 +88,12 @@
     (link-gtd :closed t
      :summary "Add confirmed GTD id links below the note's open questions."
      :required (:file :tasks :authorization)
+     :optional (:notes-dir)
+     :choices ((:authorization explicit))
+     :effects (:mutated))
+    (format :closed t
+     :summary "Refill prose paragraphs to 80 columns, align Org tables, and report wide tables."
+     :required (:file :authorization)
      :optional (:notes-dir)
      :choices ((:authorization explicit))
      :effects (:mutated))
@@ -120,8 +136,46 @@
     (when (string-empty-p (string-trim (buffer-string)))
       (error "Note body must not be empty"))))
 
+(defun denote-scribe--visible-line-width (line)
+  "Return the display column width of Org LINE with bracket links collapsed."
+  (string-width
+   (replace-regexp-in-string
+    org-link-bracket-re
+    (lambda (match)
+      (or (match-string 2 match) (match-string 1 match) match))
+    line t t)))
+
+(defun denote-scribe--wide-tables ()
+  "Return Org tables whose aligned visible width exceeds the soft threshold."
+  (let* ((tree (denote-scribe--org-tree))
+         (limit denote-scribe-table-soft-column)
+         wide)
+    (org-element-map tree 'table
+      (lambda (table)
+        (when (eq (org-element-property :type table) 'org)
+          (let ((start (org-element-property :begin table))
+                (end (org-element-property :end table))
+                (max-width 0))
+            (save-excursion
+              (goto-char start)
+              (let ((start-line (line-number-at-pos)))
+                (while (and (< (point) end) (not (eobp)))
+                  (let ((line (buffer-substring-no-properties
+                               (line-beginning-position) (line-end-position))))
+                    (when (string-match-p "\\`[ \t]*|[^-]" line)
+                      (setq max-width
+                            (max max-width
+                                 (denote-scribe--visible-line-width line)))))
+                  (forward-line 1))
+                (when (> max-width limit)
+                  (push (list :line start-line :max-width max-width) wide))))))))
+    (nreverse wide)))
+
 (defun denote-scribe--fill-org-buffer ()
-  "Fill prose paragraphs in the current Org buffer."
+  "Fill prose paragraphs and align Org tables in the current Org buffer.
+Ensure Org font-lock runs first so descriptive bracket links wrap and align by
+their visible description width.  Return a compact layout verification plist."
+  (font-lock-ensure)
   (let* ((tree (denote-scribe--org-tree))
          (positions
           (org-element-map tree 'paragraph
@@ -131,7 +185,36 @@
     (save-excursion
       (dolist (position (sort positions #'>))
         (goto-char position)
-        (org-fill-paragraph)))))
+        (org-fill-paragraph))
+      (let* ((updated-tree (denote-scribe--org-tree))
+             (tables
+              (org-element-map updated-tree 'table
+                (lambda (table)
+                  (when (eq (org-element-property :type table) 'org)
+                    (org-element-property :begin table))))))
+        (dolist (position (sort tables #'>))
+          (goto-char position)
+          (org-table-align))))
+    (let* ((wide-tables (denote-scribe--wide-tables))
+           (layout
+            (list :fill-column denote-scribe-fill-column
+                  :table-soft-column denote-scribe-table-soft-column
+                  :wide-table-count (length wide-tables)
+                  :wide-tables (seq-take wide-tables 10))))
+      (setq denote-scribe--last-layout-verification layout)
+      layout)))
+
+;;;###autoload
+(defun denote-scribe-format (file &optional notes-dir)
+  "Refill prose paragraphs and align Org tables in Denote FILE."
+  (let ((note (denote-scribe--note-file file notes-dir))
+        layout)
+    (denote-scribe--validate-note-body note)
+    (with-current-buffer (find-file-noselect note)
+      (org-with-wide-buffer
+       (setq layout (denote-scribe--fill-org-buffer))
+       (save-buffer)))
+    (list :file note :layout layout)))
 
 (defun denote-scribe--single-line (value label)
   "Return non-empty single-line VALUE or signal an error naming LABEL."
@@ -364,17 +447,29 @@ Use :operation `describe' to request operation schemas only when needed."
         (skill-runtime-describe
          denote-scribe--schemas (plist-get request :target))))
       ((or 'create 'capture)
-       (let ((created
-              (denote-scribe-create
-               (plist-get request :title)
-               (plist-get request :body-file)
-               (plist-get request :keywords)
-               (plist-get request :notes-dir)
-               (plist-get request :signature)
-               (plist-get request :date)
-               (plist-get request :kind))))
-         (skill-runtime-result operation (list :file created) 1 nil nil
-                               (list :created t))))
+       (let* ((denote-scribe--last-layout-verification nil)
+              (created
+               (denote-scribe-create
+                (plist-get request :title)
+                (plist-get request :body-file)
+                (plist-get request :keywords)
+                (plist-get request :notes-dir)
+                (plist-get request :signature)
+                (plist-get request :date)
+                (plist-get request :kind))))
+         (skill-runtime-result
+          operation (list :file created) 1 nil nil (list :created t) nil
+          (when denote-scribe--last-layout-verification
+            (list :layout denote-scribe--last-layout-verification)))))
+      ('format
+       (let ((formatted
+              (denote-scribe-format
+               (plist-get request :file)
+               (plist-get request :notes-dir))))
+         (skill-runtime-result
+          operation (list :file (plist-get formatted :file)) 1 nil nil
+          (list :mutated t) nil
+          (list :layout (plist-get formatted :layout)))))
       ('link-gtd
        (skill-runtime-result
         operation

@@ -30,7 +30,9 @@ Create an Org `:body-file` with a concrete title and string keywords.
 Apply critical thinking: distinguish evidence from inference, consider material
 counter-evidence and alternatives, and qualify conclusions by uncertainty and scope.
 Keep sources traceable. Choose a readable structure for the content; no fixed
-headings, mandatory concept extraction, or full deliberation transcript.
+headings, mandatory concept extraction, or full deliberation transcript. Keep
+table cells concise (use lists or paragraphs for long explanations), and run
+`format` after editing an existing note.
 
 An explicit request to save agreed content authorizes `capture(authorization=explicit)`.
 If the content is not yet agreed, propose it before saving. Do not proactively suggest GTD tasks.

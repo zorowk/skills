@@ -249,6 +249,66 @@
             (kill-buffer buffer))))
       (delete-directory root t))))
 
+(ert-deftest denote-format-fills-prose-to-80-aligns-tables-and-reports-wide-tables ()
+  (let* ((root (make-temp-file "denote-format-" t))
+         (notes (expand-file-name "notes" root))
+         (note (expand-file-name "20261202T120000--layout-check__test.org" notes))
+         (long-code
+          "const char *very_long_identifier_name_for_source_block_preservation_check = \"must-not-be-wrapped-beyond-80-columns\";")
+         (link-line
+          "在切进代码前先看 [[file:/home/zoro/Downloads/work/wayland/protocol/wayland.xml][wayland.xml]] 的结构以及它如何串联协议消息。"))
+    (unwind-protect
+        (progn
+          (make-directory notes)
+          (with-temp-file note
+            (insert
+             "#+title: Layout check\n\n"
+             "这是一段非常非常非常长的中文段落用来验证默认八十列折行逻辑是否能够正确把正文段落折到合适宽度并且保持语义完整不受破坏。\n\n"
+             link-line "\n\n"
+             "- 列表项一：这也是一段超过一百列的长说明文字用来验证列表内的正文段落同样会被正确折行且保留缩进对齐。\n\n"
+             "| 项 | 来源 |\n"
+             "|---+---|\n"
+             "| 短项 | [[file:/home/zoro/Downloads/work/very/deep/nested/directory/protocol/wayland.xml::wl_registry][wayland.xml]] |\n\n"
+             "| 列一 | 列二 | 列三 |\n"
+             "|---+---+---|\n"
+             "| 这是一段被塞进单元格里非常非常长的说明文本用来触发表格软宽度提示而不破坏表格行结构 | 第二列也有一段比较长的补充说明文本内容 | 第三列简短说明 |\n\n"
+             "#+begin_src c\n"
+             long-code "\n"
+             "#+end_src\n"))
+          (skill-contract-tests-assert-failure
+           (denote-scribe-run (list :operation 'format :file note :notes-dir notes))
+           'needs-input 'authorization-required)
+          (let* ((result (denote-scribe-run
+                          (list :operation 'format :file note :notes-dir notes
+                                :authorization 'explicit)))
+                 (layout (plist-get (plist-get result :verification) :layout)))
+            (should (eq (plist-get result :status) 'ok))
+            (should (equal (plist-get result :effects) '(:mutated t)))
+            (should (= (plist-get layout :fill-column) 80))
+            (should (= (plist-get layout :table-soft-column) 120))
+            ;; Only the genuinely wide prose table exceeds 120 visible columns;
+            ;; the link-heavy table stays narrow when collapsed to its link description.
+            (should (= (plist-get layout :wide-table-count) 1))
+            (should (> (plist-get (car (plist-get layout :wide-tables)) :max-width) 120))
+            (with-temp-buffer
+              (insert-file-contents note)
+              (let ((text (buffer-string)))
+                (should (string-match-p (regexp-quote long-code) text))
+                (should (string-match-p (regexp-quote link-line) text))
+                (should (string-match-p "^| 短项 | \\[\\[file:" text))
+                (should (string-match-p "^| 这是一段被塞进单元格" text))
+                (goto-char (point-min))
+                (delay-mode-hooks (org-mode))
+                (while (not (eobp))
+                  (let* ((line (buffer-substring-no-properties
+                                (line-beginning-position) (line-end-position)))
+                         (type (org-element-type (org-element-at-point))))
+                    (when (memq type '(paragraph item plain-list))
+                      (should (<= (denote-scribe--visible-line-width line) 80))))
+                  (forward-line 1))))))
+      (when-let* ((buffer (get-file-buffer note))) (kill-buffer buffer))
+      (delete-directory root t))))
+
 (provide 'denote-scribe-tests)
 
 ;;; denote-scribe-tests.el ends here
