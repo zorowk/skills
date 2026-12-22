@@ -12,20 +12,31 @@ Agent Shell 时加载；启动时不提前加载 Org、Agent Shell 或 facade。
 - 标题示例：=** TODO [#A] 3856: 解决多屏缩放问题 :BUG:=。
 - 标签：恰好一个 =:BUG:= 或 =:TASK:=。
 - 属性：=:ID:=（缺失时生成）、=:DIR:=（本地目录，必需）、=:AGENT:=（可选，默认
-  可用时为 =omp=）、=:AGENT_SESSION:=、=:AGENT_TOKEN:=、=THEFLAGGINGNOTE:=。
+  可用时为 =omp=）、=:AGENT_SESSION:=、=THEFLAGGINGNOTE:=。
 - 状态：=TODO= → =WORKING= → =DECIDING= / =REVIEW= → =DONE= 或 =CANCELLED=。
+- =org-todo-keywords= 必须包含 =WORKING=、=DECIDING=、=REVIEW=，例如：
+  #+begin_src emacs-lisp
+  (setq org-todo-keywords
+        '((sequence "TODO(t)" "WORKING(w)" "DECIDING(x)" "REVIEW(r)"
+                    "|" "DONE(d)" "CANCELLED(c@/!)")))
+  #+end_src
 
 * 快捷键（=org-agenda-mode=）
 | 键 | 行为 |
 |----+------|
 | =W= | 对当前 TODO 条目启动或恢复 agent-shell |
 | =C-c C-j= | 打开任务对应的 agent-shell buffer |
-| =C-c C-r= | 回答 DECIDING 任务，追加到 flagging note 并回到 TODO |
+| =C-c C-r= | 回答 DECIDING 任务（多行输入用 =C-q C-j=），追加到 flagging note 并回到 TODO |
+| =K= | 取消当前 WORKING 任务的运行：中断并关闭其 agent-shell buffer，转 DECIDING 并写入取消说明；保留 =AGENT_SESSION= 供后续恢复 |
+
+可以逐个对多个 TODO 条目按 =W=：每个任务有独立的 runtime、agent-shell session 与
+worktree；mode line 显示当前活跃 runtime 数量，任务进入 =DECIDING= / =REVIEW= 后从
+活跃 runtime 移除。
 
 * Facade 操作
 | 操作 | 调用方 | 行为 |
 |------+--------+------|
-| =preflight= | 任何人 | 检查 agenda 文件可读写 |
+| =preflight= | 任何人 | 检查 agenda 文件可读写、必需 TODO 状态与 agent-shell 就绪 |
 | =list= | 聊天 agent | 分页返回任务与 session 状态 |
 | =describe= | 聊天 agent | 返回操作 schema |
 | =note= | 任务内 agent | 追加 =[AI:<agent>] [analysis]= LOGBOOK 结论 |
@@ -35,15 +46,21 @@ Agent Shell 时加载；启动时不提前加载 Org、Agent Shell 或 facade。
 | =answer= | 用户 | 把回答追加到 flagging note 并回到 TODO |
 
 * Elisp 执行的固定约束
-- schema 校验、授权校验、唯一 ID 与状态/token 校验都在 facade 中完成；不合法请求返回
-  结构化 =conflict=，不修改 Org。
+- schema 校验、授权校验、唯一 ID、状态与 =AGENT_SESSION= 校验都在 facade 中完成；
+  不合法请求返回结构化 =conflict=，不修改 Org。任务内 agent 的 =note= /=progress= /
+  =decide= /=complete= 必须携带当前 agent-shell session id。
 - 派发先认领为 WORKING，再准备 worktree 并启动会话；有 AGENT_SESSION 时交给
-  agent-shell 恢复。只依赖 agent-shell 事件与状态：=init-finished= /
-  =session-restored= 提交 prompt，=error= / =clean-up= 进入 DECIDING；agent-shell
-  不产生事件的恢复失败不自动回退，任务保留当前状态由用户处理。
+  agent-shell 恢复。只依赖 agent-shell 事件与状态：新建会话等待 =init-finished=，
+  恢复会话同时等待 =session-restored= 与 =init-finished= 并核对恢复出的 session id，
+  agent-shell 回退到新会话时进入 DECIDING；=error= / =clean-up= 进入 DECIDING。
+  所有异步回调校验任务 ID 与 shell buffer 身份，旧 buffer 的事件不会影响新运行。
+  agent-shell 不产生事件的恢复失败不自动回退，由用户决定处理：对失败任务再次按 =W=
+  会转入 DECIDING，=C-c C-j= 优先显示当前运行的 shell buffer。任务结束或失败时解除
+  该 runtime 的事件订阅。
 - 新建会话的 prompt 由 Elisp 生成（任务内容、LOGBOOK 结论、flagging note、worktree、
-  规则与调用模板）；恢复会话只发送非空的 flagging note。
-- =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete= 时进入 DECIDING；
-  所有异步回调校验任务 ID、token 与当前状态。
+  规则与调用模板）；恢复会话只发送非空的 flagging note。调用模板中的 =:id=、
+  =:session=、=:text= 只在 emacsclient 传输阶段使用 UTF-8 base64，facade 接收并解码后
+  仍按普通字符串写入 Org。
+- =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete= 时进入 DECIDING。
 - LOGBOOK 只写分析结论与结果；临时沟通在 =THEFLAGGINGNOTE=/=FLAGGED= 中，恢复提交后
   清除。工作树、分支与 LOGBOOK 格式由共享的 =skill-git= / =skill-org= 实现。

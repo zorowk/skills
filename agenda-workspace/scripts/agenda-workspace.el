@@ -2,14 +2,15 @@
 
 ;;; Commentary:
 ;; Elisp facade for Org agenda tasks that are dispatched to isolated
-;; agent-shell sessions.  Org entries remain the source of truth; runtime
-;; tokens prevent stale external calls and events from changing a newer run.
+;; agent-shell sessions.  Org entries remain the source of truth; the
+;; agent-shell session id recorded in AGENT_SESSION authorizes facade calls.
 
 ;;; Code:
 
 (require 'org)
 (require 'org-id)
 (require 'org-element)
+(require 'base64)
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
@@ -81,7 +82,7 @@
 
 (defconst agenda-workspace--schemas
   `((preflight :closed t
-               :summary "Validate configured Org agenda files without mutation.")
+               :summary "Validate agenda files, required TODO states, and agent-shell readiness without mutation.")
     (list :closed t
           :summary "Return a filtered page of tasks with agent-session state."
           :optional (:states :tags :limit :offset)
@@ -94,26 +95,26 @@
               :optional (:target))
     (note :closed t
           :summary "Append a durable analysis conclusion note to the task LOGBOOK."
-          :required (:id :token :text)
-          :types ((:id non-empty-string) (:token non-empty-string)
+          :required (:id :session :text)
+          :types ((:id non-empty-string) (:session non-empty-string)
                   (:text non-empty-string))
           :effects (:mutated))
     (progress :closed t
               :summary "Replace the flagging note with a temporary progress summary."
-              :required (:id :token :text)
-              :types ((:id non-empty-string) (:token non-empty-string)
-                  (:text non-empty-string))
+              :required (:id :session :text)
+              :types ((:id non-empty-string) (:session non-empty-string)
+                      (:text non-empty-string))
               :effects (:mutated))
     (decide :closed t
             :summary "Enter DECIDING and store a question for the user in the flagging note."
-            :required (:id :token :text)
-            :types ((:id non-empty-string) (:token non-empty-string)
+            :required (:id :session :text)
+            :types ((:id non-empty-string) (:session non-empty-string)
                     (:text non-empty-string))
             :effects (:mutated))
     (complete :closed t
               :summary "Append the final result note to the LOGBOOK and enter REVIEW."
-              :required (:id :token :text)
-              :types ((:id non-empty-string) (:token non-empty-string)
+              :required (:id :session :text)
+              :types ((:id non-empty-string) (:session non-empty-string)
                       (:text non-empty-string))
               :effects (:mutated))
     (answer :closed t
@@ -132,6 +133,24 @@ directory entries keep Org's semantics; no second file list is maintained."
   (require 'org-agenda)
   (delete-dups (mapcar #'expand-file-name (org-agenda-files))))
 
+(defconst agenda-workspace-required-todo-states
+  '("WORKING" "DECIDING" "REVIEW")
+  "Org TODO states required to dispatch and review agenda tasks.")
+
+(defun agenda-workspace--todo-states ()
+  "Return all TODO keyword names configured in `org-todo-keywords'."
+  (let ((states nil))
+    (dolist (entry org-todo-keywords)
+      (let ((keywords (if (eq (car-safe entry) 'sequence)
+                          (cdr entry)
+                        (list entry))))
+        (dolist (keyword keywords)
+          (when (stringp keyword)
+            (let ((name (car (split-string keyword "(" t))))
+              (unless (member name '("" "|"))
+                (push name states)))))))
+    (delete-dups states)))
+
 (defun agenda-workspace-preflight ()
   "Return a plist describing the configured agenda workspace files."
   (let ((files (agenda-workspace--files)) errors)
@@ -142,7 +161,25 @@ directory entries keep Org's semantics; no second file list is maintained."
         (push (format "Org file is not readable: %s" file) errors))
       (unless (file-writable-p file)
         (push (format "Org file is not writable: %s" file) errors)))
+    (let ((states (agenda-workspace--todo-states)))
+      (dolist (required agenda-workspace-required-todo-states)
+        (unless (member required states)
+          (push (format "org-todo-keywords is missing state %s" required)
+                errors))))
+    (cond
+     ((fboundp 'agenda-workspace-runner--preflight-errors)
+      (setq errors (append errors
+                           (funcall 'agenda-workspace-runner--preflight-errors))))
+     ((not (locate-library "agent-shell"))
+      (push "agent-shell is unavailable" errors)))
     (list :files files :errors (nreverse errors))))
+
+(defun agenda-workspace--flagging-note-text ()
+  "Return the current flagging note with encoded newlines decoded, or nil."
+  (let ((note (skill-org-flagging-note)))
+    (and (stringp note)
+         (not (string-empty-p (string-trim note)))
+         (replace-regexp-in-string "\\\\n" "\n" (string-trim note)))))
 
 (defun agenda-workspace--snapshot ()
   "Return a compact snapshot of the current Org task heading."
@@ -154,9 +191,74 @@ directory entries keep Org's semantics; no second file list is maintained."
                   :agent (org-entry-get nil "AGENT")
                   :session (org-entry-get nil "AGENT_SESSION")
                   :flagged (and (member "FLAGGED" tags) t)
-                  :flagging-note (org-entry-get nil "THEFLAGGINGNOTE")
+                  :flagging-note (agenda-workspace--flagging-note-text)
                   :file (cdr (assq 'file item))
                   :line (cdr (assq 'line item))))))
+
+(defun agenda-workspace--task-at-marker (marker)
+  "Return the task snapshot at MARKER."
+  (unless (and (markerp marker) (marker-buffer marker))
+    (error "Task marker is no longer available"))
+  (with-current-buffer (marker-buffer marker)
+    (org-with-wide-buffer
+     (goto-char marker)
+     (org-back-to-heading t)
+     (agenda-workspace--snapshot))))
+
+(defun agenda-workspace--ensure-id ()
+  "Return current task ID, creating and saving one when missing."
+  (let ((id nil)
+        (created nil))
+    (atomic-change-group
+      (setq id (org-entry-get nil "ID"))
+      (when (or (not (stringp id)) (string-empty-p id))
+        (setq id (org-id-get-create)
+              created t))
+      (when created
+        (skill-org-save)))
+    (when created
+      (agenda-workspace--after-write))
+    id))
+
+(defun agenda-workspace--unique-id-at-point ()
+  "Return current heading ID when it is unique across agenda files."
+  (let ((id (org-entry-get nil "ID")))
+    (when (and (stringp id) (not (string-empty-p id)))
+      (let ((matches (skill-org-id-markers id (agenda-workspace--files))))
+        (unwind-protect
+            (and (= (length matches) 1) id)
+          (mapc (lambda (marker) (set-marker marker nil)) matches))))))
+
+(defun agenda-workspace--claim-task (id agent mode)
+  "Claim task ID into WORKING for AGENT under dispatch MODE.
+
+MODE is `new' or `resume'; new sessions clear any saved AGENT_SESSION,
+resume sessions keep it.  Also remove obsolete AGENT_TOKEN properties."
+  (agenda-workspace--mutate
+   id
+   (lambda ()
+     (let ((state (org-get-todo-state)))
+       (unless (equal state "TODO")
+         (skill-runtime-signal
+          'skill-runtime-conflict
+          (format "Task %s is %s, not TODO" id (or state "unmanaged"))
+          :target-type 'agenda-task :target id
+          :retry 'never :required-action 'refresh-state)))
+     (org-entry-put nil "AGENT" agent)
+     (org-entry-delete nil "AGENT_TOKEN")
+     (when (eq mode 'new)
+       (org-entry-delete nil "AGENT_SESSION"))
+     (org-todo "WORKING")
+     (agenda-workspace--snapshot))))
+
+(defun agenda-workspace--mark-deciding-at-point (reason)
+  "Move the current heading to DECIDING with REASON and return snapshot."
+  (atomic-change-group
+    (org-todo "DECIDING")
+    (agenda-workspace--set-flagging-reason reason)
+    (skill-org-save))
+  (agenda-workspace--after-write)
+  (agenda-workspace--snapshot))
 
 (defun agenda-workspace--actionable-p ()
   "Return non-nil when the current heading is an Org task entry."
@@ -195,6 +297,12 @@ directory entries keep Org's semantics; no second file list is maintained."
       (skill-runtime-result 'list (plist-get page :items)
                             (length tasks) 'ok (plist-get page :page)))))
 
+(defun agenda-workspace--after-write ()
+  "Refresh agenda and modeline after an Org task mutation."
+  (skill-org-refresh-agenda)
+  (when (fboundp 'agenda-workspace-runner--refresh-modeline)
+    (agenda-workspace-runner--refresh-modeline)))
+
 (defun agenda-workspace--mutate (id fn)
   "Run FN on unique task ID and save the resulting Org buffer.
 
@@ -211,18 +319,9 @@ saving.  Return FN's value."
                     (atomic-change-group
                       (prog1 (funcall fn)
                         (skill-org-save)))))))
-            (skill-org-refresh-agenda)
-            (when (fboundp 'agenda-workspace-runner--refresh-modeline)
-              (agenda-workspace-runner--refresh-modeline))
+            (agenda-workspace--after-write)
             result))
       (set-marker marker nil))))
-
-(defun agenda-workspace--flagging-note-text ()
-  "Return the current flagging note with encoded newlines decoded, or nil."
-  (let ((note (skill-org-flagging-note)))
-    (and (stringp note)
-         (not (string-empty-p (string-trim note)))
-         (replace-regexp-in-string "\\\\n" "\n" (string-trim note)))))
 
 (defun agenda-workspace--set-flagging-reason (reason)
   "Set the flagging note to REASON while preserving any existing note."
@@ -232,73 +331,77 @@ saving.  Return FN's value."
          (concat previous "\n\n" reason)
        reason))))
 
-(defun agenda-workspace--working-context (id token)
-  "Require current task ID to be WORKING with TOKEN and return its agent."
-  (let ((state (org-get-todo-state))
-        (actual (org-entry-get nil "AGENT_TOKEN"))
-        (agent (or (org-entry-get nil "AGENT") agenda-workspace-default-agent)))
+(defun agenda-workspace--require-working (id)
+  "Require current task ID to be WORKING."
+  (let ((state (org-get-todo-state)))
     (unless (equal state "WORKING")
       (skill-runtime-signal
        'skill-runtime-conflict
        (format "Task %s is %s, not WORKING" id (or state "unmanaged"))
        :target-type 'agenda-task :target id
-       :retry 'never :required-action 'refresh-state))
-    (unless (and (stringp actual) (equal actual token))
+       :retry 'never :required-action 'refresh-state))))
+
+(defun agenda-workspace--working-context (id session)
+  "Require current task ID to be WORKING with SESSION and return its agent."
+  (agenda-workspace--require-working id)
+  (let ((actual (org-entry-get nil "AGENT_SESSION"))
+        (agent (or (org-entry-get nil "AGENT") agenda-workspace-default-agent)))
+    (unless (and (stringp actual) (equal actual session))
       (skill-runtime-signal
        'skill-runtime-conflict
-       (format "Task %s has a stale or missing agent token" id)
+       (format "Task %s has a stale or missing agent session" id)
        :target-type 'agenda-task :target id
        :retry 'never :required-action 'refresh-state))
     agent))
 
-(defun agenda-workspace--task-settled (id token)
-  "Notify the runner that ID finished a turn under TOKEN."
+(defun agenda-workspace--task-settled (id)
+  "Notify the runner that ID finished a turn."
   (when (fboundp 'agenda-workspace-runner--task-settled)
-    (agenda-workspace-runner--task-settled id token)))
+    (agenda-workspace-runner--task-settled id)))
 
-(defun agenda-workspace--note (id token text)
-  "Append TEXT as an analysis conclusion note to task ID under TOKEN."
+(defun agenda-workspace--note (id session text)
+  "Append TEXT as an analysis conclusion note to task ID under SESSION."
   (agenda-workspace--mutate
    id
    (lambda ()
-     (let ((agent (agenda-workspace--working-context id token)))
+     (let ((agent (agenda-workspace--working-context id session)))
        (skill-org-add-note text (format "[AI:%s] [analysis] " agent))
        (agenda-workspace--snapshot)))))
 
-(defun agenda-workspace--progress (id token text)
-  "Set task ID's flagging note to TEXT under TOKEN."
+(defun agenda-workspace--progress (id session text)
+  "Set task ID's flagging note to TEXT under SESSION."
   (agenda-workspace--mutate
    id
    (lambda ()
-     (agenda-workspace--working-context id token)
+     (agenda-workspace--working-context id session)
      (skill-org-set-flagging-note text)
      (agenda-workspace--snapshot))))
 
-(defun agenda-workspace--decide (id token text)
+(defun agenda-workspace--decide (id session text)
   "Store TEXT as the user question in the flagging note and enter DECIDING."
   (let ((snapshot
          (agenda-workspace--mutate
           id
           (lambda ()
-            (agenda-workspace--working-context id token)
+            (agenda-workspace--working-context id session)
             (org-todo "DECIDING")
             (skill-org-set-flagging-note text)
             (agenda-workspace--snapshot)))))
-    (agenda-workspace--task-settled id token)
+    (agenda-workspace--task-settled id)
     snapshot))
 
-(defun agenda-workspace--complete (id token text)
+(defun agenda-workspace--complete (id session text)
   "Append final result TEXT to LOGBOOK, enter REVIEW and clear flags for task ID."
   (let ((snapshot
          (agenda-workspace--mutate
           id
           (lambda ()
-            (let ((agent (agenda-workspace--working-context id token)))
+            (let ((agent (agenda-workspace--working-context id session)))
               (skill-org-add-note text (format "[AI:%s] [result] " agent))
               (org-todo "REVIEW")
               (skill-org-clear-flagging-note)
               (agenda-workspace--snapshot))))))
-    (agenda-workspace--task-settled id token)
+    (agenda-workspace--task-settled id)
     snapshot))
 
 (defun agenda-workspace--answer (id text)
@@ -326,25 +429,55 @@ resumes it by AGENT_SESSION."
          (org-todo "TODO")
          (agenda-workspace--snapshot))))))
 
-(defun agenda-workspace--fail-task (id token reason)
-  "Move WORKING task ID under TOKEN to DECIDING with REASON.
+(defun agenda-workspace--finish-working (id reason strict)
+  "Move WORKING task ID to DECIDING with REASON and return non-nil.
 
-Do nothing when the task already left WORKING or token no longer matches."
-  (condition-case nil
+When STRICT is non-nil, signal a conflict unless the task is WORKING."
+  (let ((changed nil))
+    (agenda-workspace--mutate
+     id
+     (lambda ()
+       (let ((state (org-get-todo-state)))
+         (if (equal state "WORKING")
+             (progn
+               (org-todo "DECIDING")
+               (agenda-workspace--set-flagging-reason reason)
+               (setq changed t)
+               (agenda-workspace--snapshot))
+           (when strict
+             (skill-runtime-signal
+              'skill-runtime-conflict
+              (format "Task %s is %s, not WORKING" id (or state "unmanaged"))
+              :target-type 'agenda-task :target id
+              :retry 'never :required-action 'refresh-state))))))
+    changed))
+
+(defun agenda-workspace--fail-task (id reason)
+  "Move WORKING task ID to DECIDING with REASON.
+
+Do nothing when the task already left WORKING."
+  (condition-case err
       (progn
-        (agenda-workspace--mutate
-         id
-         (lambda ()
-           (let ((state (org-get-todo-state))
-                 (actual (org-entry-get nil "AGENT_TOKEN")))
-            (when (and (equal state "WORKING")
-                       (stringp actual)
-                       (equal actual token))
-              (org-todo "DECIDING")
-              (agenda-workspace--set-flagging-reason reason)
-              (agenda-workspace--snapshot)))))
+        (agenda-workspace--finish-working id reason nil)
         t)
-    (error nil)))
+    (error
+     (message "agenda-workspace: failed to record failure for %s: %s"
+              id (error-message-string err))
+     nil)))
+
+(defun agenda-workspace--cancel-task (id reason)
+  "Cancel WORKING task ID into DECIDING with REASON."
+  (agenda-workspace--finish-working id reason t))
+
+(defun agenda-workspace--submit-session (id session)
+  "Record agent-shell SESSION on WORKING task ID and clear its flagging note."
+  (agenda-workspace--mutate
+   id
+   (lambda ()
+     (agenda-workspace--require-working id)
+     (org-entry-put nil "AGENT_SESSION" session)
+     (skill-org-clear-flagging-note)
+     (agenda-workspace--snapshot))))
 
 (defun agenda-workspace--entry-body ()
   "Return current entry body using the Org parser.
@@ -389,45 +522,49 @@ text parse."
   "Return non-nil when NOTE text starts with an AI agent marker."
   (string-match-p "\\`\\[AI:[^]]+\\]" (or (plist-get note :text) "")))
 
-(defun agenda-workspace--prompt-commands (id token)
-  "Return English facade call templates for ID under TOKEN."
-  (let ((facade agenda-workspace--facade-file))
-    (format
-     (concat
-      "Call the facade with emacsclient --eval and wait for the result; do not claim success on failure.\n"
-      "Task ID: %s\n"
-      "Token: %s\n\n"
-      "Analysis conclusion (durable LOGBOOK note):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote note) :id \"%s\" :token \"%s\" :text \"analysis conclusion\")))'\n\n"
-      "Progress (temporary flagging note):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote progress) :id \"%s\" :token \"%s\" :text \"progress summary\")))'\n\n"
-      "Decision or question for the user (temporary flagging note):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote decide) :id \"%s\" :token \"%s\" :text \"question for the user\")))'\n\n"
-      "Completion (final result kept in LOGBOOK):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote complete) :id \"%s\" :token \"%s\" :text \"final result\")))'")
-     id token
-     facade id token
-     facade id token
-     facade id token
-     facade id token)))
+(defun agenda-workspace--transport-decode (value)
+  "Decode UTF-8 base64 VALUE from the emacsclient transport template."
+  (decode-coding-string (base64-decode-string value) 'utf-8))
 
-(defun agenda-workspace--prompt (id token context &optional resuming new-token)
-  "Build the English task prompt for ID under TOKEN and CONTEXT.
+(defun agenda-workspace--transport-encode (value)
+  "Encode VALUE as UTF-8 base64 for the emacsclient transport template."
+  (base64-encode-string (encode-coding-string value 'utf-8) t))
+
+(defun agenda-workspace--prompt-commands (id session)
+  "Return English facade call templates for ID with SESSION."
+  (let* ((facade agenda-workspace--facade-file)
+        (encoded-id (agenda-workspace--transport-encode id))
+        (encoded-session (agenda-workspace--transport-encode session))
+        (template
+         (lambda (operation placeholder)
+           (format
+            "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote %s) :id (agenda-workspace--transport-decode \"%s\") :session (agenda-workspace--transport-decode \"%s\") :text (agenda-workspace--transport-decode \"%s\"))))'"
+            facade operation encoded-id encoded-session placeholder))))
+    (string-join
+     (list
+      "Call the facade with emacsclient --eval and wait for the result; do not claim success on failure."
+      (format "Task ID: %s\nSession: %s" id session)
+      "Transport encoding: :id, :session, and :text are UTF-8 base64 decoded only during transport. Replace each BASE64_* placeholder with the standard base64 encoding of the UTF-8 text (use a single line with no whitespace); do not inline raw text or quotes."
+      (concat "Analysis conclusion (durable LOGBOOK note):\n"
+              (funcall template "note" "BASE64_UTF8_ANALYSIS_CONCLUSION"))
+      (concat "Progress (temporary flagging note):\n"
+              (funcall template "progress" "BASE64_UTF8_PROGRESS_SUMMARY"))
+      (concat "Decision or question for the user (temporary flagging note):\n"
+              (funcall template "decide" "BASE64_UTF8_QUESTION_FOR_USER"))
+      (concat "Completion (final result kept in LOGBOOK):\n"
+              (funcall template "complete" "BASE64_UTF8_FINAL_RESULT")))
+     "\n\n")))
+
+(defun agenda-workspace--prompt (id session context &optional resuming)
+  "Build the English task prompt for ID under SESSION and CONTEXT.
 
 When RESUMING is non-nil, agent-shell restores the session history itself;
-return only the pending flagging note (and, when NEW-TOKEN is non-nil, the
-fresh token), or nil when there is nothing to send."
+return only the pending flagging note, or nil when there is nothing to send."
   (org-back-to-heading t)
   (let ((flag-note (agenda-workspace--flagging-note-text)))
     (if resuming
-        (let ((parts
-               (delq nil
-                     (list
-                      (when flag-note
-                        (format "User message for Org task %s:\n%s" id flag-note))
-                      (when new-token
-                        (format "Task %s is WORKING again. Token: %s" id token))))))
-          (and parts (string-join parts "\n\n")))
+        (when flag-note
+          (format "User message for Org task %s:\n%s" id flag-note))
       (let* ((title (org-get-heading t t t t))
              (priority (org-entry-get nil "PRIORITY"))
              (tags (org-get-tags nil t))
@@ -490,13 +627,14 @@ fresh token), or nil when there is nothing to send."
                                    (plist-get note :text)))
                          ai-notes "\n\n")))
               rules
-              (agenda-workspace--prompt-commands id token)))
+              (agenda-workspace--prompt-commands id session)))
          "\n\n")))))
 
-(defun agenda-workspace--prompt-for-task (id token context &optional resuming new-token)
-  "Return the prompt for task ID under TOKEN without mutating Org.
+(defun agenda-workspace--prompt-for-task (id session context &optional resuming)
+  "Return the prompt for task ID under SESSION without mutating Org.
 
-Verify the task is still WORKING with TOKEN before building the prompt."
+Verify the task is still WORKING (and, when RESUMING, still carries
+SESSION) before building the prompt."
   (let ((marker (skill-org-id-marker id (agenda-workspace--files))))
     (unwind-protect
         (with-current-buffer (marker-buffer marker)
@@ -504,8 +642,10 @@ Verify the task is still WORKING with TOKEN before building the prompt."
             (org-with-wide-buffer
              (goto-char marker)
              (org-back-to-heading t)
-             (agenda-workspace--working-context id token)
-             (agenda-workspace--prompt id token context resuming new-token))))
+             (if resuming
+                 (agenda-workspace--working-context id session)
+               (agenda-workspace--require-working id))
+             (agenda-workspace--prompt id session context resuming))))
       (set-marker marker nil))))
 
 ;;;###autoload
@@ -535,28 +675,28 @@ Use :operation `describe' to request operation schemas when needed."
           (skill-runtime-result
            operation
            (agenda-workspace--note
-            (plist-get request :id) (plist-get request :token)
+            (plist-get request :id) (plist-get request :session)
             (plist-get request :text))
            1 nil nil (list :mutated t)))
          ('progress
           (skill-runtime-result
            operation
            (agenda-workspace--progress
-            (plist-get request :id) (plist-get request :token)
+            (plist-get request :id) (plist-get request :session)
             (plist-get request :text))
            1 nil nil (list :mutated t)))
          ('decide
           (skill-runtime-result
            operation
            (agenda-workspace--decide
-            (plist-get request :id) (plist-get request :token)
+            (plist-get request :id) (plist-get request :session)
             (plist-get request :text))
            1 nil nil (list :mutated t)))
          ('complete
           (skill-runtime-result
            operation
            (agenda-workspace--complete
-            (plist-get request :id) (plist-get request :token)
+            (plist-get request :id) (plist-get request :session)
             (plist-get request :text))
            1 nil nil (list :mutated t)))
          ('answer

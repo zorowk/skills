@@ -28,13 +28,16 @@ unavailable only if an unsandboxed `emacsclient --eval` fails.
 - Do not create, split, schedule, or rewrite tasks from chat, and do not scan
   Org files to dispatch work.
 - Task agents report only through the facade operations `note`, `progress`,
-  `decide`, and `complete` with the task ID and token from their prompt.
+  `decide`, and `complete` with the task ID and agent-shell session ID from
+  their prompt.
 - Agents never commit, push, merge, or edit Org directly; the user reviews and
   closes tasks.
 - LOGBOOK holds durable conclusions and results; temporary conversation stays
   in the flagging note. Session history and restoration belong to agent-shell.
 - `W` starts or restores a task session, `C-c C-j` opens the session buffer,
-  and `C-c C-r` answers a `DECIDING` task.
+  `C-c C-r` answers a `DECIDING` task, and `K` cancels a `WORKING` task's
+  running session and moves it to `DECIDING`. Several tasks may be active at
+  once; the mode line counts active runtimes.
 
 File source, properties, states, operations, and data conventions are in
 [references/workflow.org](references/workflow.org).

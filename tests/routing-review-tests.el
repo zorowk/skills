@@ -275,7 +275,7 @@
                 blog-explicit-publish
                 denote-confirmed-conversation-note git-explicit-commit
                 git-explicit-review git-review-without-mutation-authorization
-                agenda-workspace-stale-token live-buffer-and-git-review))
+                agenda-workspace-stale-session live-buffer-and-git-review))
     (should (> (length (plist-get (skill-routing-evaluation-input id) :messages)) 1)))
   (let ((case (seq-find
                (lambda (case)

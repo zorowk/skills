@@ -21,20 +21,23 @@
 (defvar org-agenda-mode-map)
 
 (declare-function agenda-workspace-run "agenda-workspace" (request))
-(declare-function agenda-workspace--files "agenda-workspace" ())
-(declare-function agenda-workspace--mutate "agenda-workspace" (id fn))
-(declare-function agenda-workspace--working-context "agenda-workspace"
-                  (id token))
-(declare-function agenda-workspace--set-flagging-reason "agenda-workspace"
-                  (reason))
 (declare-function agenda-workspace--prompt-for-task "agenda-workspace"
-                  (id token context &optional resuming new-token))
+                  (id session context &optional resuming))
 (declare-function agenda-workspace--fail-task "agenda-workspace"
-                  (id token reason))
-(declare-function skill-org-save "skill-org" ())
-(declare-function skill-org-clear-flagging-note "skill-org" ())
-(declare-function skill-org-refresh-agenda "skill-org" ())
-(declare-function skill-org-id-markers "skill-org" (id files))
+                  (id reason))
+(declare-function agenda-workspace--cancel-task "agenda-workspace"
+                  (id reason))
+(declare-function agenda-workspace--submit-session "agenda-workspace"
+                  (id session))
+(declare-function agenda-workspace--snapshot "agenda-workspace" ())
+(declare-function agenda-workspace--task-at-marker "agenda-workspace"
+                  (marker))
+(declare-function agenda-workspace--ensure-id "agenda-workspace" ())
+(declare-function agenda-workspace--unique-id-at-point "agenda-workspace" ())
+(declare-function agenda-workspace--claim-task "agenda-workspace"
+                  (id agent mode))
+(declare-function agenda-workspace--mark-deciding-at-point "agenda-workspace"
+                  (reason))
 (declare-function skill-git-source-repositories "skill-git" (directory))
 (declare-function skill-git-fetch-origin "skill-git" (root &optional remote))
 (declare-function skill-git-default-branch "skill-git" (root &optional remote))
@@ -48,24 +51,38 @@
 (declare-function agent-shell-subscribe-to "agent-shell" t)
 (declare-function agent-shell-session-id "agent-shell" t)
 (declare-function agent-shell-buffers "agent-shell" t)
+(declare-function agent-shell-status "agent-shell" (&key shell-buffer))
 (declare-function agent-shell-initialized-p "agent-shell" (&key shell-buffer))
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell" t)
 (declare-function agent-shell--resolve-config-designator "agent-shell"
                   (designator))
+(declare-function agent-shell-unsubscribe "agent-shell" (&key subscription))
+(declare-function agent-shell-interrupt "agent-shell" (&optional force))
 (declare-function skill-loader-load "skill-loader" (file api-symbol minimum))
+
+(defconst agenda-workspace-runner--agent-shell-functions
+  '(agent-shell--new-shell
+    agent-shell--start
+    agent-shell--insert-to-shell-buffer
+    agent-shell--resolve-config-designator
+    agent-shell-subscribe-to
+    agent-shell-unsubscribe
+    agent-shell-session-id
+    agent-shell-buffers
+    agent-shell-status
+    agent-shell-initialized-p
+    agent-shell-interrupt)
+  "agent-shell functions required by the runner adapter.")
 
 (defvar agenda-workspace-runner--tasks (make-hash-table :test #'equal)
   "Map task IDs to transient runtime plists.")
-
-(defvar agenda-workspace-runner--current-batch nil
-  "Current modeline batch plist (:id ID :tasks (ID...)).")
 
 (defvar agenda-workspace-runner--enabled nil
   "Non-nil when persistent modeline and agenda bindings are installed.")
 
 (defconst agenda-workspace-runner--mode-line-form
   '(:eval (agenda-workspace-runner-mode-line))
-  "Mode line construct showing the current dispatch batch.")
+  "Mode line construct showing active agenda-workspace runtimes.")
 
 (defun agenda-workspace-runner--load ()
   "Load and validate the facade and Git helpers when needed."
@@ -79,14 +96,33 @@
     (skill-loader-load (expand-file-name "skill-git.el" common)
                        'skill-git-api-version 2)))
 
-(defun agenda-workspace--resolve-agent-config (identifier)
+(defun agenda-workspace-runner--require-agent-shell ()
+  "Load agent-shell and verify the adapter API is present."
+  (unless (require 'agent-shell nil t)
+    (error "agent-shell is unavailable"))
+  (let ((missing (seq-remove #'fboundp
+                             agenda-workspace-runner--agent-shell-functions)))
+    (when missing
+      (error "agent-shell is incompatible; missing: %s"
+             (mapconcat #'symbol-name missing ", ")))))
+
+(defun agenda-workspace-runner--preflight-errors ()
+  "Return readiness errors for agent-shell and the default agent."
+  (condition-case err
+      (progn
+        (agenda-workspace-runner--require-agent-shell)
+        (agenda-workspace-runner--resolve-agent-config
+         agenda-workspace-default-agent)
+        nil)
+    (error (list (error-message-string err)))))
+
+(defun agenda-workspace-runner--resolve-agent-config (identifier)
   "Return the agent-shell configuration for IDENTIFIER, or signal an error."
   (let* ((name (or identifier agenda-workspace-default-agent))
          (designator (if (symbolp name)
                          name
                        (intern (downcase (string-trim name))))))
-    (unless (require 'agent-shell nil t)
-      (error "agent-shell is unavailable"))
+    (agenda-workspace-runner--require-agent-shell)
     (or (agent-shell--resolve-config-designator designator)
         (error "Agent is not configured or unavailable: %s" name))))
 
@@ -99,13 +135,13 @@
   (agent-shell--start :config config :cwd cwd
                       :session-id session-id :new-session t :no-focus t))
 
-(defun agenda-workspace--task-number (title)
+(defun agenda-workspace-runner--task-number (title)
   "Extract the leading numeric task identifier from TITLE."
   (when (and (stringp title)
              (string-match "\\`\\([0-9]+\\):" title))
     (match-string 1 title)))
 
-(defun agenda-workspace--branch-suffix (tag number id)
+(defun agenda-workspace-runner--branch-suffix (tag number id)
   "Return (BRANCH . SUFFIX) for task TAG, NUMBER, and ID."
   (if number
       (let ((lower (downcase tag)))
@@ -152,90 +188,57 @@ create it inside DIR named <repo>-<suffix>."
 (defun agenda-workspace-runner--task-identity (title id tags)
   "Return tag, branch, and suffix for task TITLE, ID, and TAGS."
   (let* ((tag (agenda-workspace-runner--task-tag tags))
-         (number (agenda-workspace--task-number title))
-         (names (agenda-workspace--branch-suffix tag number id)))
+         (number (agenda-workspace-runner--task-number title))
+         (names (agenda-workspace-runner--branch-suffix tag number id)))
     (list :tag tag :branch (car names) :suffix (cdr names))))
+
+(defun agenda-workspace-runner--task-descriptor (task)
+  "Validate facade snapshot TASK and return run fields."
+  (let* ((title (plist-get task :title))
+         (id (plist-get task :id))
+         (tags (plist-get task :tags))
+         (dir (agenda-workspace-runner--validated-dir (plist-get task :dir)))
+         (identity (agenda-workspace-runner--task-identity title id tags))
+         (config (agenda-workspace-runner--resolve-agent-config
+                  (or (plist-get task :agent)
+                      agenda-workspace-default-agent)))
+         (actual-agent (symbol-name (map-elt config :identifier))))
+    (list :id id :title title :tags tags :dir dir
+          :agent actual-agent :config config
+          :branch (plist-get identity :branch)
+          :suffix (plist-get identity :suffix)
+          :tag (plist-get identity :tag))))
 
 (defun agenda-workspace-runner--prepare-task ()
   "Validate current TODO heading and return task info."
-  (let* ((title (org-get-heading t t t t))
-         (id (or (org-entry-get nil "ID") (org-id-get-create)))
-         (tags (org-get-tags nil t))
-         (identity (agenda-workspace-runner--task-identity title id tags))
-         (dir-raw (org-entry-get nil "DIR"))
-         (agent-raw (or (org-entry-get nil "AGENT")
-                        agenda-workspace-default-agent))
-         (raw-token (org-entry-get nil "AGENT_TOKEN"))
-         (token (and (stringp raw-token)
-                     (not (string-empty-p raw-token))
-                     raw-token))
-         (session (org-entry-get nil "AGENT_SESSION")))
-    (let ((matches (skill-org-id-markers id (agenda-workspace--files))))
-      (unwind-protect
-          (unless (= (length matches) 1)
-            (error "Org ID is not unique: %s" id))
-        (mapc (lambda (marker) (set-marker marker nil)) matches)))
-    (setq dir-raw (agenda-workspace-runner--validated-dir dir-raw))
-    (let* ((config (agenda-workspace--resolve-agent-config agent-raw))
-           (actual-agent (symbol-name (map-elt config :identifier)))
-           (mode (if (and (stringp session)
-                          (not (string-empty-p session)))
-                     'resume
-                   'new)))
-      (list :id id :title title :tags tags :dir dir-raw
-            :agent actual-agent :config config :mode mode
-            :token (and (eq mode 'resume) token)
-            :session (and (stringp session)
-                          (not (string-empty-p session))
-                          session)
-            :branch (plist-get identity :branch)
-            :suffix (plist-get identity :suffix)
-            :tag (plist-get identity :tag)))))
+  (agenda-workspace--ensure-id)
+  (let* ((task (agenda-workspace--snapshot))
+         (id (plist-get task :id))
+         (session (plist-get task :session)))
+    (unless (agenda-workspace--unique-id-at-point)
+      (error "Org ID is not unique: %s" id))
+    (let ((descriptor (agenda-workspace-runner--task-descriptor task))
+          (mode (if (and (stringp session)
+                         (not (string-empty-p session)))
+                    'resume
+                  'new)))
+      (append descriptor
+              (list :mode mode
+                    :session (and (stringp session)
+                                  (not (string-empty-p session))
+                                  session))))))
 
-(defun agenda-workspace-runner--unique-id-at-point ()
-  "Return current heading ID when it is unique across agenda files."
-  (let ((id (org-entry-get nil "ID")))
-    (when (and (stringp id) (not (string-empty-p id)))
-      (let ((matches (skill-org-id-markers id (agenda-workspace--files))))
-        (unwind-protect
-            (and (= (length matches) 1) id)
-          (mapc (lambda (marker) (set-marker marker nil)) matches))))))
-
-(defun agenda-workspace-runner--mark-deciding-at-point (reason)
-  "Move current TODO heading to DECIDING with REASON in the flagging note."
-  (atomic-change-group
-    (org-todo "DECIDING")
-    (agenda-workspace--set-flagging-reason reason)
-    (skill-org-save))
-  (skill-org-refresh-agenda)
-  (agenda-workspace-runner--refresh-modeline))
-
-(defun agenda-workspace-runner--claim-task (info batch-id)
-  "Claim task INFO into WORKING before slow work.
-
-Resume mode keeps the existing token so the restored session can keep using
-the token from its history; a new token is generated when missing."
-  (let* ((existing (and (eq (plist-get info :mode) 'resume)
-                        (plist-get info :token)))
-         (generated (not existing))
-         (token (or existing (org-id-uuid))))
-    (atomic-change-group
-      (org-entry-put nil "AGENT" (plist-get info :agent))
-      (unless existing
-        (org-entry-put nil "AGENT_TOKEN" token))
-      (when (eq (plist-get info :mode) 'new)
-        (org-entry-delete nil "AGENT_SESSION"))
-      (org-todo "WORKING")
-      (skill-org-save))
-    (skill-org-refresh-agenda)
-    (puthash (plist-get info :id)
-             (list :id (plist-get info :id) :token token
-                   :phase 'preparing :buffer nil :batch batch-id
-                   :info info :context nil)
-             agenda-workspace-runner--tasks)
-    (agenda-workspace-runner--refresh-modeline)
-    (plist-put info :token token)
-    (plist-put info :token-generated generated)))
+(defun agenda-workspace-runner--claim-task (info)
+  "Claim task INFO into WORKING before slow work."
+  (agenda-workspace--claim-task
+   (plist-get info :id) (plist-get info :agent) (plist-get info :mode))
+  (puthash (plist-get info :id)
+           (list :id (plist-get info :id)
+                 :phase 'preparing :buffer nil
+                 :info info :context nil :subscriptions nil)
+           agenda-workspace-runner--tasks)
+  (agenda-workspace-runner--refresh-modeline)
+  info)
 
 (defun agenda-workspace-runner--worktree-specs (dir suffix)
   "Return repository and worktree path specs for DIR with branch SUFFIX."
@@ -247,13 +250,9 @@ the token from its history; a new token is generated when missing."
                     dir repo suffix))))
    (skill-git-source-repositories dir)))
 
-(defun agenda-workspace-runner--task-cwd (dir title id tags)
-  "Return the validated working directory for a task."
-  (let* ((dir (agenda-workspace-runner--validated-dir dir))
-         (identity (agenda-workspace-runner--task-identity title id tags))
-         (branch (plist-get identity :branch))
-         (suffix (plist-get identity :suffix))
-         (specs (agenda-workspace-runner--worktree-specs dir suffix)))
+(defun agenda-workspace-runner--worktree-cwd (dir branch suffix)
+  "Return the validated task cwd for DIR, BRANCH, and SUFFIX."
+  (let ((specs (agenda-workspace-runner--worktree-specs dir suffix)))
     (if (null specs)
         dir
       (let ((paths
@@ -266,6 +265,13 @@ the token from its history; a new token is generated when missing."
                   path))
               specs)))
         (if (= (length paths) 1) (car paths) dir)))))
+
+(defun agenda-workspace-runner--task-cwd (dir title id tags)
+  "Return the validated working directory for a task."
+  (let* ((dir (agenda-workspace-runner--validated-dir dir))
+         (identity (agenda-workspace-runner--task-identity title id tags)))
+    (agenda-workspace-runner--worktree-cwd
+     dir (plist-get identity :branch) (plist-get identity :suffix))))
 
 (defun agenda-workspace-runner--prepare-worktrees (info)
   "Prepare worktrees for INFO and return context plist."
@@ -315,103 +321,131 @@ the token from its history; a new token is generated when missing."
 (defun agenda-workspace-runner--finalize-submit (runtime buffer session-id)
   "Build prompt, submit it in BUFFER, then record the session and consume the flag note."
   (let* ((id (plist-get runtime :id))
-         (token (plist-get runtime :token))
          (info (plist-get runtime :info))
          (context (plist-get runtime :context))
          (resuming (eq (plist-get info :mode) 'resume))
          (prompt (agenda-workspace--prompt-for-task
-                  id token context resuming
-                  (plist-get info :token-generated))))
+                  id session-id context resuming)))
     (when (and (stringp prompt) (not (string-empty-p prompt)))
-      (agent-shell--insert-to-shell-buffer
-       :shell-buffer buffer :text prompt :submit t :no-focus t))
-    (agenda-workspace--mutate
-     id
-     (lambda ()
-       (agenda-workspace--working-context id token)
-       (org-entry-put nil "AGENT_SESSION" session-id)
-       (skill-org-clear-flagging-note)))
+      (unless (agent-shell--insert-to-shell-buffer
+               :shell-buffer buffer :text prompt :submit t :no-focus t)
+        (error "agent-shell did not accept the task prompt")))
+    (agenda-workspace--submit-session id session-id)
     prompt))
 
-(defun agenda-workspace-runner--on-ready (id token buffer)
-  "Handle session readiness for task ID under TOKEN in BUFFER."
+(defun agenda-workspace-runner--live-runtime (id &optional buffer)
+  "Return runtime for ID, optionally restricted to BUFFER."
   (let ((runtime (gethash id agenda-workspace-runner--tasks)))
+    (and runtime
+         (or (null buffer)
+             (eq buffer (plist-get runtime :buffer)))
+         runtime)))
+
+(defun agenda-workspace-runner--on-ready (id buffer)
+  "Handle session readiness for task ID in BUFFER."
+  (let ((runtime (agenda-workspace-runner--live-runtime id buffer)))
     (when (and runtime
-               (equal token (plist-get runtime :token))
                (memq (plist-get runtime :phase) '(starting restoring))
                (buffer-live-p buffer))
       (puthash id (plist-put runtime :phase 'submitting)
                agenda-workspace-runner--tasks)
       (condition-case err
           (progn
-            (let ((session-id (agent-shell-session-id :shell-buffer buffer)))
+            (let* ((runtime (agenda-workspace-runner--live-runtime id buffer))
+                   (info (plist-get runtime :info))
+                   (session-id (agent-shell-session-id :shell-buffer buffer)))
               (unless (and (stringp session-id)
                            (not (string-empty-p session-id)))
                 (error "agent-shell did not return a session id"))
+              (when (and (eq (plist-get info :mode) 'resume)
+                         (not (equal session-id (plist-get info :session))))
+                (error "agent-shell did not restore session %s (got %s)"
+                       (plist-get info :session) session-id))
               (agenda-workspace-runner--finalize-submit
-               (gethash id agenda-workspace-runner--tasks)
-               buffer session-id))
-            (let ((runtime (gethash id agenda-workspace-runner--tasks)))
-              (when (and runtime (equal token (plist-get runtime :token)))
+               runtime buffer session-id))
+            (let ((runtime (agenda-workspace-runner--live-runtime id buffer)))
+              (when runtime
                 (puthash id (plist-put runtime :phase 'running)
                          agenda-workspace-runner--tasks)
                 (agenda-workspace-runner--refresh-modeline))))
         (error
          (agenda-workspace-runner--fail-runtime
-          id token
+          id
           (format "Failed to prepare the session: %s"
-                  (error-message-string err))))))))
+                  (error-message-string err))
+          buffer))))))
 
-(defun agenda-workspace-runner--fail-runtime (id token reason)
-  "Fail task ID under TOKEN into DECIDING with REASON and drop runtime."
-  (let ((runtime (gethash id agenda-workspace-runner--tasks)))
-    (when (and runtime (equal token (plist-get runtime :token)))
-      (remhash id agenda-workspace-runner--tasks)
-      (agenda-workspace--fail-task id token reason)
-      (agenda-workspace-runner--refresh-modeline))))
+(defun agenda-workspace-runner--unsubscribe-runtime (runtime)
+  "Unsubscribe agent-shell event tokens recorded in RUNTIME."
+  (when (and runtime (fboundp 'agent-shell-unsubscribe))
+    (let ((buffer (plist-get runtime :buffer))
+          (tokens (plist-get runtime :subscriptions)))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (dolist (token tokens)
+            (ignore-errors
+              (agent-shell-unsubscribe :subscription token))))))))
 
-(defun agenda-workspace-runner--on-turn-complete (id token)
-  "Enter DECIDING when a turn ends without decide or complete."
-  (let ((runtime (gethash id agenda-workspace-runner--tasks)))
+(defun agenda-workspace-runner--fail-runtime (id reason &optional buffer)
+  "Fail task ID into DECIDING with REASON and drop runtime.
+
+When BUFFER is non-nil, only handle the runtime owned by BUFFER."
+  (when-let* ((runtime (agenda-workspace-runner--live-runtime id buffer)))
+    (agenda-workspace-runner--unsubscribe-runtime runtime)
+    (remhash id agenda-workspace-runner--tasks)
+    (agenda-workspace--fail-task id reason)
+    (agenda-workspace-runner--refresh-modeline)))
+
+(defun agenda-workspace-runner--on-turn-complete (id buffer)
+  "Enter DECIDING when a turn ends without decide or complete in BUFFER."
+  (let ((runtime (agenda-workspace-runner--live-runtime id buffer)))
     (when (and runtime
-               (equal token (plist-get runtime :token))
                (eq (plist-get runtime :phase) 'running))
       (agenda-workspace-runner--fail-runtime
-       id token "agent ended its turn without calling decide or complete"))))
+       id "agent ended its turn without calling decide or complete"
+       buffer))))
 
-(defun agenda-workspace-runner--on-clean-up (id token)
-  "Handle agent-shell clean-up event for task ID under TOKEN."
-  (let ((runtime (gethash id agenda-workspace-runner--tasks)))
-    (when (and runtime (equal token (plist-get runtime :token)))
-      (remhash id agenda-workspace-runner--tasks)
-      (agenda-workspace--fail-task id token "agent-shell buffer was closed")
-      (agenda-workspace-runner--refresh-modeline))))
+(defun agenda-workspace-runner--on-clean-up (id buffer)
+  "Handle agent-shell clean-up event for task ID in BUFFER."
+  (agenda-workspace-runner--fail-runtime
+   id "agent-shell buffer was closed" buffer))
 
-(defun agenda-workspace-runner--subscribe (buffer id token info)
-  "Subscribe to lifecycle events of BUFFER for ID under TOKEN."
-  (let ((ready-event (if (eq (plist-get info :mode) 'resume)
-                        'session-restored
-                      'init-finished)))
-    (agent-shell-subscribe-to
-     :shell-buffer buffer :event ready-event
-     :on-event (lambda (_event)
-                 (agenda-workspace-runner--on-ready id token buffer)))
-    (agent-shell-subscribe-to
-     :shell-buffer buffer :event 'turn-complete
-     :on-event (lambda (_event)
-                 (agenda-workspace-runner--on-turn-complete id token)))
-    (agent-shell-subscribe-to
-     :shell-buffer buffer :event 'error
-     :on-event (lambda (_event)
-                 (agenda-workspace-runner--fail-runtime
-                  id token "agent-shell reported an error")))
-    (agent-shell-subscribe-to
-     :shell-buffer buffer :event 'clean-up
-     :on-event (lambda (_event)
-                 (agenda-workspace-runner--on-clean-up id token)))))
+(defun agenda-workspace-runner--subscribe (buffer id info)
+  "Subscribe to lifecycle events of BUFFER for ID and return tokens.
 
-(defun agenda-workspace-runner--launch (id token)
-  "Launch or resume agent-shell for task ID under TOKEN."
+Resumed shells may emit `session-restored' on success or only
+`init-finished' when agent-shell falls back to a new session; listen to
+both and verify the restored session id in `--on-ready'."
+  (let ((ready-events (if (eq (plist-get info :mode) 'resume)
+                          '(session-restored init-finished)
+                        '(init-finished)))
+        subscriptions)
+    (dolist (event ready-events)
+      (push (agent-shell-subscribe-to
+             :shell-buffer buffer :event event
+             :on-event (lambda (_event)
+                         (agenda-workspace-runner--on-ready id buffer)))
+            subscriptions))
+    (push (agent-shell-subscribe-to
+           :shell-buffer buffer :event 'turn-complete
+           :on-event (lambda (_event)
+                       (agenda-workspace-runner--on-turn-complete id buffer)))
+          subscriptions)
+    (push (agent-shell-subscribe-to
+           :shell-buffer buffer :event 'error
+           :on-event (lambda (_event)
+                       (agenda-workspace-runner--fail-runtime
+                        id "agent-shell reported an error" buffer)))
+          subscriptions)
+    (push (agent-shell-subscribe-to
+           :shell-buffer buffer :event 'clean-up
+           :on-event (lambda (_event)
+                       (agenda-workspace-runner--on-clean-up id buffer)))
+          subscriptions)
+    (nreverse subscriptions)))
+
+(defun agenda-workspace-runner--launch (id)
+  "Launch or resume agent-shell for task ID."
   (let* ((runtime (gethash id agenda-workspace-runner--tasks))
          (info (plist-get runtime :info))
          (context (plist-get runtime :context))
@@ -423,27 +457,30 @@ the token from its history; a new token is generated when missing."
                     (agenda-workspace-runner--resume-shell
                      (plist-get info :config) cwd (plist-get info :session))
                   (agenda-workspace-runner--new-shell
-                   (plist-get info :config) cwd))))
+                   (plist-get info :config) cwd)))
+               (subscriptions nil))
           (unless (buffer-live-p buffer)
             (error "agent-shell did not return a live buffer"))
-          (let ((runtime (gethash id agenda-workspace-runner--tasks)))
-            (when (and runtime (equal token (plist-get runtime :token)))
-              (puthash id (plist-put runtime :buffer buffer)
-                       agenda-workspace-runner--tasks)))
-          (agenda-workspace-runner--subscribe buffer id token info)
+          (when-let* ((runtime (agenda-workspace-runner--live-runtime id)))
+            (puthash id (plist-put runtime :buffer buffer)
+                     agenda-workspace-runner--tasks))
+          (setq subscriptions (agenda-workspace-runner--subscribe buffer id info))
+          (when-let* ((runtime (agenda-workspace-runner--live-runtime id)))
+            (puthash id (plist-put runtime :subscriptions subscriptions)
+                     agenda-workspace-runner--tasks))
           (when (and (fboundp 'agent-shell-initialized-p)
                      (ignore-errors
                        (agent-shell-initialized-p :shell-buffer buffer)))
-            (agenda-workspace-runner--on-ready id token buffer))
+            (agenda-workspace-runner--on-ready id buffer))
           (list :status 'started :reason nil))
       (error
        (let ((reason (format "Failed to start agent-shell: %s"
                              (error-message-string err))))
-         (agenda-workspace-runner--fail-runtime id token reason)
+         (agenda-workspace-runner--fail-runtime id reason)
          (list :status 'deciding :reason reason))))))
 
-(defun agenda-workspace-runner--dispatch-one (marker batch-id)
-  "Dispatch the TODO task at MARKER in BATCH-ID."
+(defun agenda-workspace-runner--dispatch-one (marker)
+  "Dispatch the TODO task at MARKER."
   (with-current-buffer (marker-buffer marker)
     (save-excursion
       (goto-char marker)
@@ -453,7 +490,7 @@ the token from its history; a new token is generated when missing."
             (let ((info (agenda-workspace-runner--prepare-task)))
               (goto-char marker)
               (org-back-to-heading t)
-              (let ((info (agenda-workspace-runner--claim-task info batch-id)))
+              (let ((info (agenda-workspace-runner--claim-task info)))
                 (condition-case err2
                     (let ((context
                            (agenda-workspace-runner--prepare-worktrees info)))
@@ -469,7 +506,7 @@ the token from its history; a new token is generated when missing."
                                  agenda-workspace-runner--tasks))
                       (let ((launch
                              (agenda-workspace-runner--launch
-                              (plist-get info :id) (plist-get info :token))))
+                              (plist-get info :id))))
                         (list :id (plist-get info :id) :title title
                               :status (plist-get launch :status)
                               :reason (plist-get launch :reason))))
@@ -477,15 +514,15 @@ the token from its history; a new token is generated when missing."
                    (let ((reason (format "Failed to prepare the environment: %s"
                                          (error-message-string err2))))
                      (agenda-workspace-runner--fail-runtime
-                      (plist-get info :id) (plist-get info :token) reason)
+                      (plist-get info :id) reason)
                      (list :id (plist-get info :id) :title title
                            :status 'deciding :reason reason))))))
           (error
-           (let ((reason (error-message-string err))
-                 (safe-id (agenda-workspace-runner--unique-id-at-point)))
-             (goto-char marker)
-             (org-back-to-heading t)
-             (agenda-workspace-runner--mark-deciding-at-point reason)
+             (let ((reason (error-message-string err))
+                   (safe-id (agenda-workspace--unique-id-at-point)))
+               (goto-char marker)
+               (org-back-to-heading t)
+               (agenda-workspace--mark-deciding-at-point reason)
              (list :id safe-id :title title
                    :status 'deciding :reason reason))))))))
 
@@ -493,13 +530,14 @@ the token from its history; a new token is generated when missing."
   "Start an agent-shell session for the TODO task at point.
 
 Intended for the `org-agenda-mode` shortcut: dispatch only the current
-entry, pass its content in the initial prompt, and optionally display the
-newly started shell buffer."
+entry, pass its content in the initial prompt, and display the newly
+started shell buffer."
   (interactive)
   (agenda-workspace-runner--load)
   (let* ((marker (agenda-workspace-runner--marker-at-point))
          (title nil)
-         (state nil))
+         (state nil)
+         (id nil))
     (unwind-protect
         (progn
           (with-current-buffer (marker-buffer marker)
@@ -507,18 +545,28 @@ newly started shell buffer."
              (goto-char marker)
              (org-back-to-heading t)
              (setq title (org-get-heading t t t t)
-                   state (org-get-todo-state))))
+                   state (org-get-todo-state)
+                   id (org-entry-get nil "ID"))))
           (unless (equal state "TODO")
+            (when (equal state "WORKING")
+              (let* ((runtime (and (stringp id)
+                                   (gethash id agenda-workspace-runner--tasks)))
+                     (buffer (plist-get runtime :buffer)))
+                (when (and runtime
+                           (buffer-live-p buffer)
+                           (eq (ignore-errors
+                                 (agent-shell-status :shell-buffer buffer))
+                               'failed))
+                  (agenda-workspace-runner--fail-runtime
+                   id "agent-shell failed to start or restore the session"
+                   buffer)
+                  (user-error "Task %s failed to start or restore; moved to DECIDING"
+                              title))))
             (user-error "Task %s is %s; only TODO tasks can start agent-shell"
                         title (or state "unmanaged")))
-          (let* ((batch-id (org-id-uuid))
-                 (outcome
-                  (agenda-workspace-runner--dispatch-one marker batch-id))
+          (let* ((outcome
+                  (agenda-workspace-runner--dispatch-one marker))
                  (id (plist-get outcome :id)))
-            (when id
-              (agenda-workspace-runner--set-batch
-               (list :id batch-id :tasks (list id)
-                     :markers (list (cons id (copy-marker marker))))))
             (agenda-workspace-runner--refresh-modeline)
             (pcase (plist-get outcome :status)
               ('started
@@ -536,60 +584,39 @@ newly started shell buffer."
             outcome))
       (set-marker marker nil))))
 
-(defun agenda-workspace-runner--task-settled (id token)
-  "Drop runtime state for ID after decide or complete under TOKEN."
-  (let ((runtime (gethash id agenda-workspace-runner--tasks)))
-    (when (and runtime (equal token (plist-get runtime :token)))
-      (remhash id agenda-workspace-runner--tasks)
-      (agenda-workspace-runner--refresh-modeline))))
+(defun agenda-workspace-runner--task-settled (id)
+  "Drop runtime state for ID after decide or complete."
+  (when-let* ((runtime (gethash id agenda-workspace-runner--tasks)))
+    (agenda-workspace-runner--unsubscribe-runtime runtime)
+    (remhash id agenda-workspace-runner--tasks)
+    (agenda-workspace-runner--refresh-modeline)))
 
 (defun agenda-workspace-runner--refresh-modeline ()
   "Request a mode line refresh after runtime or task state changes."
   (ignore-errors (force-mode-line-update t)))
 
-(defun agenda-workspace-runner--set-batch (batch)
-  "Install BATCH and release markers from the previous batch."
-  (when-let* ((previous agenda-workspace-runner--current-batch))
-    (dolist (entry (plist-get previous :markers))
-      (when (markerp (cdr entry))
-        (set-marker (cdr entry) nil))))
-  (setq agenda-workspace-runner--current-batch batch))
-
-(defun agenda-workspace-runner--batch-state (marker)
-  "Return the Org TODO state at MARKER, or nil when unavailable."
-  (when (and (markerp marker) (marker-buffer marker))
-    (with-current-buffer (marker-buffer marker)
-      (save-excursion
-        (save-restriction
-          (widen)
-          (goto-char marker)
-          (org-get-todo-state))))))
-
 (defun agenda-workspace-runner-mode-line ()
-  "Return the current dispatch batch progress string, or nil."
-  (when-let* ((batch agenda-workspace-runner--current-batch)
-              (tasks (plist-get batch :tasks))
-              (markers (plist-get batch :markers)))
-    (let* ((states
-            (mapcar
-             (lambda (id)
-               (agenda-workspace-runner--batch-state
-                (cdr (assoc id markers))))
-             tasks))
-           (finished
-            (seq-every-p
-             (lambda (state)
-               (or (null state)
-                   (member state '("DONE" "CANCELLED"))))
-             states)))
-      (unless finished
-        (let ((done
-               (seq-count
-                (lambda (state)
-                  (not (equal state "WORKING")))
-                states)))
-          (propertize (format " ⚙ %d/%d" done (length tasks))
-                      'face 'mode-line-emphasis))))))
+  "Return a mode line summary for active task runtimes, or nil."
+  (let (runtimes)
+    (maphash (lambda (_id runtime) (push runtime runtimes))
+             agenda-workspace-runner--tasks)
+    (when runtimes
+      (let ((details
+             (mapconcat
+              #'identity
+              (sort
+               (mapcar
+                (lambda (runtime)
+                  (format "%s %s"
+                          (or (plist-get (plist-get runtime :info) :id)
+                              (plist-get runtime :id))
+                          (plist-get runtime :phase)))
+                runtimes)
+               #'string<)
+              ", ")))
+        (propertize (format " ⚙ %d" (length runtimes))
+                    'face 'mode-line-emphasis
+                    'help-echo (format "agenda-workspace active: %s" details))))))
 
 (defun agenda-workspace-runner--marker-at-point ()
   "Return the Org marker for point in an Org or agenda buffer."
@@ -605,22 +632,37 @@ newly started shell buffer."
    (t (user-error "Use this command from an Org or org-agenda buffer"))))
 
 (defun agenda-workspace-runner--task-ref-at-point ()
-  "Return task properties for the Org entry at point or agenda line."
+  "Return the facade task snapshot at point or on the agenda line."
   (let ((marker (agenda-workspace-runner--marker-at-point)))
     (unwind-protect
-        (with-current-buffer (marker-buffer marker)
-          (org-with-wide-buffer
-           (goto-char marker)
-           (org-back-to-heading t)
-           (list :id (org-entry-get nil "ID")
-                 :title (org-get-heading t t t t)
-                 :tags (org-get-tags nil t)
-                 :session (org-entry-get nil "AGENT_SESSION")
-                 :state (org-get-todo-state)
-                 :agent (or (org-entry-get nil "AGENT")
-                            agenda-workspace-default-agent)
-                 :dir (org-entry-get nil "DIR"))))
+        (agenda-workspace--task-at-marker marker)
       (set-marker marker nil))))
+
+(defun agenda-workspace-runner--session-buffer (session)
+  "Return a live agent-shell buffer with SESSION, or nil."
+  (when (and (stringp session)
+             (not (string-empty-p session))
+             (fboundp 'agent-shell-buffers)
+             (fboundp 'agent-shell-session-id))
+    (seq-find
+     (lambda (candidate)
+       (and (buffer-live-p candidate)
+            (equal session
+                   (ignore-errors
+                     (agent-shell-session-id :shell-buffer candidate)))))
+     (ignore-errors (agent-shell-buffers)))))
+
+(defun agenda-workspace-runner--stop-shell (buffer)
+  "Interrupt running work in agent-shell BUFFER and close it."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'agent-shell-mode)
+                 (memq (ignore-errors
+                         (agent-shell-status :shell-buffer buffer))
+                       '(busy blocked)))
+        (ignore-errors (agent-shell-interrupt t))))
+    (let ((kill-buffer-query-functions nil))
+      (ignore-errors (kill-buffer buffer)))))
 
 (defun agenda-workspace-runner-answer-at-point ()
   "Interactively answer the DECIDING task at point or on the agenda line."
@@ -630,10 +672,10 @@ newly started shell buffer."
          (id (plist-get task :id)))
     (unless (and (stringp id) (not (string-empty-p id)))
       (user-error "Current task is missing :ID:"))
-    (unless (equal (plist-get task :state) "DECIDING")
+    (unless (equal (plist-get task :todo) "DECIDING")
       (user-error "Current task is %s, not DECIDING"
-                  (or (plist-get task :state) "unmanaged")))
-    (let ((text (read-string "Answer: ")))
+                  (or (plist-get task :todo) "unmanaged")))
+    (let ((text (read-string "Answer (C-q C-j for newline): ")))
       (when (string-empty-p (string-trim text))
         (user-error "Answer cannot be empty"))
       (let ((result
@@ -653,31 +695,61 @@ newly started shell buffer."
   (interactive)
   (agenda-workspace-runner--load)
   (let* ((task (agenda-workspace-runner--task-ref-at-point))
+         (id (plist-get task :id))
+         (runtime (and (stringp id)
+                       (gethash id agenda-workspace-runner--tasks)))
+         (active (plist-get runtime :buffer))
          (session (plist-get task :session)))
-    (unless (and (stringp session) (not (string-empty-p session)))
-      (user-error "Task has no saved agent session"))
-    (unless (require 'agent-shell nil t)
-      (user-error "agent-shell is unavailable"))
-    (let ((buffer
-           (seq-find
-            (lambda (candidate)
-              (and (buffer-live-p candidate)
-                   (equal session
-                          (ignore-errors
-                            (agent-shell-session-id :shell-buffer candidate)))))
-            (agent-shell-buffers))))
-      (if buffer
-          (pop-to-buffer buffer)
-        (let* ((config (agenda-workspace--resolve-agent-config
-                        (plist-get task :agent)))
-               (cwd (agenda-workspace-runner--task-cwd
-                     (plist-get task :dir)
-                     (plist-get task :title)
-                     (plist-get task :id)
-                     (plist-get task :tags)))
-               (new-buffer (agenda-workspace-runner--resume-shell
-                            config cwd session)))
-          (pop-to-buffer new-buffer))))))
+    (if (buffer-live-p active)
+        (pop-to-buffer active)
+      (unless (and (stringp session) (not (string-empty-p session)))
+        (user-error "Task has no saved agent session"))
+      (unless (require 'agent-shell nil t)
+        (user-error "agent-shell is unavailable"))
+      (let ((buffer (agenda-workspace-runner--session-buffer session)))
+        (if buffer
+            (pop-to-buffer buffer)
+          (let* ((descriptor
+                  (agenda-workspace-runner--task-descriptor task))
+                 (cwd (agenda-workspace-runner--worktree-cwd
+                       (plist-get descriptor :dir)
+                       (plist-get descriptor :branch)
+                       (plist-get descriptor :suffix)))
+                 (new-buffer (agenda-workspace-runner--resume-shell
+                              (plist-get descriptor :config)
+                              cwd session)))
+            (pop-to-buffer new-buffer)))))))
+
+(defun agenda-workspace-runner-cancel-at-point ()
+  "Cancel the active WORKING task at point or on the agenda line.
+
+Interrupt and close the task's agent-shell session, remove its runtime,
+and move the task to DECIDING with a cancellation note.  The saved
+AGENT_SESSION is kept so the next dispatch can resume or report the
+cancellation through `answer'."
+  (interactive)
+  (agenda-workspace-runner--load)
+  (let* ((task (agenda-workspace-runner--task-ref-at-point))
+         (id (plist-get task :id))
+         (state (plist-get task :todo))
+         (session (plist-get task :session)))
+    (unless (and (stringp id) (not (string-empty-p id)))
+      (user-error "Current task is missing :ID:"))
+    (unless (equal state "WORKING")
+      (user-error "Current task is %s, not WORKING"
+                  (or state "unmanaged")))
+    (let* ((runtime (gethash id agenda-workspace-runner--tasks))
+           (active (plist-get runtime :buffer))
+           (matched (agenda-workspace-runner--session-buffer session))
+           (buffers (delete-dups (delq nil (list active matched)))))
+      (when runtime
+        (agenda-workspace-runner--unsubscribe-runtime runtime))
+      (remhash id agenda-workspace-runner--tasks)
+      (dolist (buffer buffers)
+        (agenda-workspace-runner--stop-shell buffer))
+      (agenda-workspace--cancel-task id "Cancelled by user")
+      (agenda-workspace-runner--refresh-modeline)
+      (message "Cancelled task %s; moved to DECIDING for user input" id))))
 
 (defun agenda-workspace-runner-enable ()
   "Install the persistent modeline segment and org-agenda bindings."
@@ -694,7 +766,9 @@ newly started shell buffer."
     (define-key org-agenda-mode-map (kbd "C-c C-j")
                 #'agenda-workspace-runner-open-session)
     (define-key org-agenda-mode-map (kbd "C-c C-r")
-                #'agenda-workspace-runner-answer-at-point))
+                #'agenda-workspace-runner-answer-at-point)
+    (define-key org-agenda-mode-map (kbd "K")
+                #'agenda-workspace-runner-cancel-at-point))
   (setq agenda-workspace-runner--enabled t)
   t)
 
