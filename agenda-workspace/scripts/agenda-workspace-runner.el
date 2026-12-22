@@ -19,6 +19,7 @@
   "Directory containing the agenda-workspace runner and facade.")
 
 (defvar org-agenda-mode-map)
+(defvar agent-shell-prefer-viewport-interaction)
 
 (declare-function agenda-workspace-run "agenda-workspace" (request))
 (declare-function agenda-workspace--prompt-for-task "agenda-workspace"
@@ -53,7 +54,8 @@
 (declare-function agent-shell-buffers "agent-shell" t)
 (declare-function agent-shell-status "agent-shell" (&key shell-buffer))
 (declare-function agent-shell-initialized-p "agent-shell" (&key shell-buffer))
-(declare-function agent-shell--insert-to-shell-buffer "agent-shell" t)
+(declare-function agent-shell-insert "agent-shell"
+                  (&key text submit no-focus shell-buffer))
 (declare-function agent-shell--resolve-config-designator "agent-shell"
                   (designator))
 (declare-function agent-shell-unsubscribe "agent-shell" (&key subscription))
@@ -63,7 +65,7 @@
 (defconst agenda-workspace-runner--agent-shell-functions
   '(agent-shell--new-shell
     agent-shell--start
-    agent-shell--insert-to-shell-buffer
+    agent-shell-insert
     agent-shell--resolve-config-designator
     agent-shell-subscribe-to
     agent-shell-unsubscribe
@@ -76,9 +78,6 @@
 
 (defvar agenda-workspace-runner--tasks (make-hash-table :test #'equal)
   "Map task IDs to transient runtime plists.")
-
-(defvar agenda-workspace-runner--enabled nil
-  "Non-nil when persistent modeline and agenda bindings are installed.")
 
 (defconst agenda-workspace-runner--mode-line-form
   '(:eval (agenda-workspace-runner-mode-line))
@@ -266,13 +265,6 @@ create it inside DIR named <repo>-<suffix>."
               specs)))
         (if (= (length paths) 1) (car paths) dir)))))
 
-(defun agenda-workspace-runner--task-cwd (dir title id tags)
-  "Return the validated working directory for a task."
-  (let* ((dir (agenda-workspace-runner--validated-dir dir))
-         (identity (agenda-workspace-runner--task-identity title id tags)))
-    (agenda-workspace-runner--worktree-cwd
-     dir (plist-get identity :branch) (plist-get identity :suffix))))
-
 (defun agenda-workspace-runner--prepare-worktrees (info)
   "Prepare worktrees for INFO and return context plist."
   (let* ((dir (plist-get info :dir))
@@ -327,9 +319,10 @@ create it inside DIR named <repo>-<suffix>."
          (prompt (agenda-workspace--prompt-for-task
                   id session-id context resuming)))
     (when (and (stringp prompt) (not (string-empty-p prompt)))
-      (unless (agent-shell--insert-to-shell-buffer
-               :shell-buffer buffer :text prompt :submit t :no-focus t)
-        (error "agent-shell did not accept the task prompt")))
+      (let ((agent-shell-prefer-viewport-interaction nil))
+        (unless (agent-shell-insert
+                 :shell-buffer buffer :text prompt :submit t :no-focus t)
+          (error "agent-shell did not accept the task prompt"))))
     (agenda-workspace--submit-session id session-id)
     prompt))
 
@@ -769,7 +762,6 @@ cancellation through `answer'."
                 #'agenda-workspace-runner-answer-at-point)
     (define-key org-agenda-mode-map (kbd "K")
                 #'agenda-workspace-runner-cancel-at-point))
-  (setq agenda-workspace-runner--enabled t)
   t)
 
 (provide 'agenda-workspace-runner)

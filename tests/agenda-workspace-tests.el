@@ -115,7 +115,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                (lambda (&rest _) "session-123"))
               ((symbol-function 'agent-shell-initialized-p)
                (lambda (&rest _) nil))
-              ((symbol-function 'agent-shell--insert-to-shell-buffer)
+              ((symbol-function 'agent-shell-insert)
                (lambda (&rest args)
                  (plist-put ,vars :prompts
                             (cons args (plist-get ,vars :prompts)))
@@ -600,9 +600,15 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                                    (directory-file-name
                                     (expand-file-name "qt6-wayland-bug-3856"
                                                       container)))))))
-            (should (equal (agenda-workspace-runner--task-cwd
-                            container "3856: Task" "task-id" '("BUG"))
-                           (expand-file-name "qt6-wayland-bug-3856" container)))))
+            (let ((identity
+                   (agenda-workspace-runner--task-identity
+                    "3856: Task" "task-id" '("BUG"))))
+              (should (equal (agenda-workspace-runner--worktree-cwd
+                              container
+                              (plist-get identity :branch)
+                              (plist-get identity :suffix))
+                             (expand-file-name "qt6-wayland-bug-3856"
+                                               container))))))
       (delete-directory root t))))
 
 (ert-deftest agenda-workspace-modeline-counts-active-runtimes ()
@@ -814,21 +820,22 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
         (let ((blocked (agenda-workspace-run '(:operation preflight))))
           (should (eq (plist-get blocked :status) 'blocked))
           (should (plist-get (plist-get blocked :data) :errors))))
-      (let* ((org-todo-keywords '((sequence "TODO" "DONE")))
-             (blocked (agenda-workspace-run '(:operation preflight))))
+       (cl-letf (((symbol-function 'agenda-workspace-runner--require-agent-shell)
+                 (lambda () (error "agent-shell is unavailable"))))
+         (let ((blocked (agenda-workspace-run '(:operation preflight))))
+           (should (eq (plist-get blocked :status) 'blocked))
+           (should (seq-some
+                   (lambda (message)
+                     (string-match-p "agent-shell is unavailable" message))
+                   (plist-get (plist-get blocked :data) :errors)))))
+      (agenda-workspace-tests-write
+       file "#+TODO: TODO DONE\n* Tasks\n")
+      (let ((blocked (agenda-workspace-run '(:operation preflight))))
         (should (eq (plist-get blocked :status) 'blocked))
         (should (seq-some
                  (lambda (message)
-                   (string-match-p "missing state WORKING" message))
-                 (plist-get (plist-get blocked :data) :errors))))
-      (cl-letf (((symbol-function 'agenda-workspace-runner--require-agent-shell)
-                 (lambda () (error "agent-shell is unavailable"))))
-        (let ((blocked (agenda-workspace-run '(:operation preflight))))
-          (should (eq (plist-get blocked :status) 'blocked))
-          (should (seq-some
-                   (lambda (message)
-                     (string-match-p "agent-shell is unavailable" message))
-                   (plist-get (plist-get blocked :data) :errors))))))))
+                   (string-match-p "missing TODO state WORKING" message))
+                 (plist-get (plist-get blocked :data) :errors)))))))
 
 (ert-deftest agenda-workspace-submit-failure-preserves-flag-note ()
   (agenda-workspace-tests-with-file
@@ -841,7 +848,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
     (agenda-workspace-tests-with-shell-stubs stubs
       (let ((outcome (agenda-workspace-tests-start-at-point file)))
         (should (eq (plist-get outcome :status) 'started)))
-      (cl-letf (((symbol-function 'agent-shell--insert-to-shell-buffer)
+      (cl-letf (((symbol-function 'agent-shell-insert)
                  (lambda (&rest _) (error "insert failed"))))
         (agenda-workspace-tests-fire stubs 'init-finished))
       (with-current-buffer (find-file-noselect file)
@@ -868,7 +875,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                     'started))
         (let* ((args (agenda-workspace-tests-subscription stubs 'init-finished))
                (callback (plist-get args :on-event)))
-          (cl-letf (((symbol-function 'agent-shell--insert-to-shell-buffer)
+          (cl-letf (((symbol-function 'agent-shell-insert)
                      (lambda (&rest _) nil)))
             (funcall callback nil))))
       (with-current-buffer (find-file-noselect file)
@@ -1039,6 +1046,21 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                  (should (string-match-p "Cancelled by user" note))))))
         (remhash "task-cancel" agenda-workspace-runner--tasks)
         (when (buffer-live-p shell) (kill-buffer shell))))))
+
+(ert-deftest agenda-workspace-state-change-ignores-blockers-and-verifies ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 1: State change :BUG:\n"
+       ":PROPERTIES:\n:ID: task-state\n:DIR: " dir "\n:END:\n"))
+    (with-current-buffer (find-file-noselect file)
+      (org-with-wide-buffer
+       (goto-char (point-min))
+       (re-search-forward "^\\*\\* TODO ")
+       (let ((org-blocker-hook (list (lambda (&rest _) nil))))
+         (agenda-workspace--set-todo-state "WORKING"))
+       (should (equal (org-get-todo-state) "WORKING"))))))
 
 (ert-deftest agenda-workspace-stop-shell-interrupts-and-kills ()
   (let ((shell (generate-new-buffer " *aw-stop-shell*"))

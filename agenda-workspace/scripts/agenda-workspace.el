@@ -52,6 +52,8 @@
                   "../../common/scripts/skill-runtime" (schemas request))
 
 (defvar org-agenda-files)
+(defvar org-blocker-hook)
+(defvar org-inhibit-logging)
 (declare-function skill-org-save "../../common/scripts/skill-org" ())
 (declare-function skill-org-item-at-point "../../common/scripts/skill-org"
                   (&optional create-id))
@@ -128,28 +130,22 @@
 (defun agenda-workspace--files ()
   "Return configured Org agenda files as expanded file names.
 
-Resolve `org-agenda-files' through Org's own helper so string, list, and
-directory entries keep Org's semantics; no second file list is maintained."
+Resolve `org-agenda-files' through Org's own helper with UNRESTRICTED
+non-nil so an active agenda restriction does not hide other task files.
+String, list, and directory entries keep Org's semantics."
   (require 'org-agenda)
-  (delete-dups (mapcar #'expand-file-name (org-agenda-files))))
+  (delete-dups (mapcar #'expand-file-name (org-agenda-files t))))
 
 (defconst agenda-workspace-required-todo-states
   '("WORKING" "DECIDING" "REVIEW")
   "Org TODO states required to dispatch and review agenda tasks.")
 
-(defun agenda-workspace--todo-states ()
-  "Return all TODO keyword names configured in `org-todo-keywords'."
-  (let ((states nil))
-    (dolist (entry org-todo-keywords)
-      (let ((keywords (if (eq (car-safe entry) 'sequence)
-                          (cdr entry)
-                        (list entry))))
-        (dolist (keyword keywords)
-          (when (stringp keyword)
-            (let ((name (car (split-string keyword "(" t))))
-              (unless (member name '("" "|"))
-                (push name states)))))))
-    (delete-dups states)))
+(defun agenda-workspace--file-todo-states (file)
+  "Return effective TODO states for agenda FILE using Org's parser."
+  (with-current-buffer (find-file-noselect file)
+    (if (derived-mode-p 'org-mode)
+        (copy-sequence org-todo-keywords-1)
+      (error "Org agenda file is not in Org mode: %s" file))))
 
 (defun agenda-workspace-preflight ()
   "Return a plist describing the configured agenda workspace files."
@@ -160,12 +156,16 @@ directory entries keep Org's semantics; no second file list is maintained."
       (unless (file-readable-p file)
         (push (format "Org file is not readable: %s" file) errors))
       (unless (file-writable-p file)
-        (push (format "Org file is not writable: %s" file) errors)))
-    (let ((states (agenda-workspace--todo-states)))
-      (dolist (required agenda-workspace-required-todo-states)
-        (unless (member required states)
-          (push (format "org-todo-keywords is missing state %s" required)
-                errors))))
+        (push (format "Org file is not writable: %s" file) errors))
+      (when (file-readable-p file)
+        (condition-case err
+            (let ((states (agenda-workspace--file-todo-states file)))
+              (dolist (required agenda-workspace-required-todo-states)
+                (unless (member required states)
+                  (push (format "%s is missing TODO state %s" file required)
+                        errors))))
+          (error
+           (push (error-message-string err) errors)))))
     (cond
      ((fboundp 'agenda-workspace-runner--preflight-errors)
       (setq errors (append errors
@@ -248,13 +248,13 @@ resume sessions keep it.  Also remove obsolete AGENT_TOKEN properties."
      (org-entry-delete nil "AGENT_TOKEN")
      (when (eq mode 'new)
        (org-entry-delete nil "AGENT_SESSION"))
-     (org-todo "WORKING")
+     (agenda-workspace--set-todo-state "WORKING")
      (agenda-workspace--snapshot))))
 
 (defun agenda-workspace--mark-deciding-at-point (reason)
   "Move the current heading to DECIDING with REASON and return snapshot."
   (atomic-change-group
-    (org-todo "DECIDING")
+    (agenda-workspace--set-todo-state "DECIDING")
     (agenda-workspace--set-flagging-reason reason)
     (skill-org-save))
   (agenda-workspace--after-write)
@@ -331,6 +331,14 @@ saving.  Return FN's value."
          (concat previous "\n\n" reason)
        reason))))
 
+(defun agenda-workspace--set-todo-state (state)
+  "Set current heading TODO STATE without logging or blockers and verify it."
+  (let ((org-blocker-hook nil)
+        (org-inhibit-logging t))
+    (org-todo state))
+  (unless (equal (org-get-todo-state) state)
+    (error "Org refused to set task state to %s" state)))
+
 (defun agenda-workspace--require-working (id)
   "Require current task ID to be WORKING."
   (let ((state (org-get-todo-state)))
@@ -384,7 +392,7 @@ saving.  Return FN's value."
           id
           (lambda ()
             (agenda-workspace--working-context id session)
-            (org-todo "DECIDING")
+            (agenda-workspace--set-todo-state "DECIDING")
             (skill-org-set-flagging-note text)
             (agenda-workspace--snapshot)))))
     (agenda-workspace--task-settled id)
@@ -398,7 +406,7 @@ saving.  Return FN's value."
           (lambda ()
             (let ((agent (agenda-workspace--working-context id session)))
               (skill-org-add-note text (format "[AI:%s] [result] " agent))
-              (org-todo "REVIEW")
+              (agenda-workspace--set-todo-state "REVIEW")
               (skill-org-clear-flagging-note)
               (agenda-workspace--snapshot))))))
     (agenda-workspace--task-settled id)
@@ -426,7 +434,7 @@ resumes it by AGENT_SESSION."
                         (concat previous "\n\n" entry)
                       entry)))
          (skill-org-set-flagging-note note)
-         (org-todo "TODO")
+         (agenda-workspace--set-todo-state "TODO")
          (agenda-workspace--snapshot))))))
 
 (defun agenda-workspace--finish-working (id reason strict)
@@ -438,12 +446,12 @@ When STRICT is non-nil, signal a conflict unless the task is WORKING."
      id
      (lambda ()
        (let ((state (org-get-todo-state)))
-         (if (equal state "WORKING")
-             (progn
-               (org-todo "DECIDING")
-               (agenda-workspace--set-flagging-reason reason)
-               (setq changed t)
-               (agenda-workspace--snapshot))
+          (if (equal state "WORKING")
+              (progn
+                (agenda-workspace--set-todo-state "DECIDING")
+                (agenda-workspace--set-flagging-reason reason)
+                (setq changed t)
+                (agenda-workspace--snapshot))
            (when strict
              (skill-runtime-signal
               'skill-runtime-conflict

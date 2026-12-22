@@ -36,7 +36,7 @@ worktree；mode line 显示当前活跃 runtime 数量，任务进入 =DECIDING=
 * Facade 操作
 | 操作 | 调用方 | 行为 |
 |------+--------+------|
-| =preflight= | 任何人 | 检查 agenda 文件可读写、必需 TODO 状态与 agent-shell 就绪 |
+| =preflight= | 任何人 | 检查 agenda 文件可读写、各文件有效 TODO 状态（含 =#+TODO:=）与 agent-shell 就绪 |
 | =list= | 聊天 agent | 分页返回任务与 session 状态 |
 | =describe= | 聊天 agent | 返回操作 schema |
 | =note= | 任务内 agent | 追加 =[AI:<agent>] [analysis]= LOGBOOK 结论 |
