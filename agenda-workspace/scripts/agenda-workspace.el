@@ -122,7 +122,7 @@
             :types ((:id non-empty-string) (:text non-empty-string))
             :choices ((:authorization explicit))
             :effects (:mutated)))
-  "Compact request schemas for `agenda-workspace-execute'.")
+  "Compact request schemas for `agenda-workspace-run'.")
 
 (defun agenda-workspace--files ()
   "Return configured Org agenda files as expanded file names.
@@ -398,13 +398,13 @@ text parse."
       "Task ID: %s\n"
       "Token: %s\n\n"
       "Analysis conclusion (durable LOGBOOK note):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote note) :id \"%s\" :token \"%s\" :text \"analysis conclusion\")))'\n\n"
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote note) :id \"%s\" :token \"%s\" :text \"analysis conclusion\")))'\n\n"
       "Progress (temporary flagging note):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote progress) :id \"%s\" :token \"%s\" :text \"progress summary\")))'\n\n"
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote progress) :id \"%s\" :token \"%s\" :text \"progress summary\")))'\n\n"
       "Decision or question for the user (temporary flagging note):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote decide) :id \"%s\" :token \"%s\" :text \"question for the user\")))'\n\n"
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote decide) :id \"%s\" :token \"%s\" :text \"question for the user\")))'\n\n"
       "Completion (final result kept in LOGBOOK):\n"
-      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote complete) :id \"%s\" :token \"%s\" :text \"final result\")))'")
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote complete) :id \"%s\" :token \"%s\" :text \"final result\")))'")
      id token
      facade id token
      facade id token
@@ -509,7 +509,7 @@ Verify the task is still WORKING with TOKEN before building the prompt."
       (set-marker marker nil))))
 
 ;;;###autoload
-(defun agenda-workspace-execute (request)
+(defun agenda-workspace-run (request)
   "Execute measured agenda-workspace REQUEST through one facade entry.
 
 Use :operation `describe' to request operation schemas when needed."

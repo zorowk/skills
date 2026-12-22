@@ -17,7 +17,7 @@ status and schemas through the Elisp facade:
 ```elisp
 (progn
   (load-file "<skill-dir>/scripts/agenda-workspace.el")
-  (agenda-workspace-execute '(:operation list :tags ("BUG"))))
+  (agenda-workspace-run '(:operation list :tags ("BUG"))))
 ```
 
 Use `'(:operation describe :target OP)` for schemas. Report the server

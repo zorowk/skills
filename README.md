@@ -46,7 +46,7 @@ flowchart TB
 
     subgraph FACADES["五个公开入口"]
         NAV["Navigator<br/>emacs-code-navigator-query"]
-        AGENDA["Agenda Workspace<br/>agenda-workspace-execute"]
+        AGENDA["Agenda Workspace<br/>agenda-workspace-run"]
         SCRIBE["Denote<br/>denote-scribe-run"]
         COMMIT["Git Commit<br/>ai-git-commit-run"]
         BLOG["博客<br/>org-blog-exporter-run"]

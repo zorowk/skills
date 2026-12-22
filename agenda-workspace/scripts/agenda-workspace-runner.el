@@ -20,7 +20,7 @@
 
 (defvar org-agenda-mode-map)
 
-(declare-function agenda-workspace-execute "agenda-workspace" (request))
+(declare-function agenda-workspace-run "agenda-workspace" (request))
 (declare-function agenda-workspace--files "agenda-workspace" ())
 (declare-function agenda-workspace--mutate "agenda-workspace" (id fn))
 (declare-function agenda-workspace--working-context "agenda-workspace"
@@ -637,7 +637,7 @@ newly started shell buffer."
       (when (string-empty-p (string-trim text))
         (user-error "Answer cannot be empty"))
       (let ((result
-             (agenda-workspace-execute
+             (agenda-workspace-run
               (list :operation 'answer :id id :text text
                     :authorization 'explicit))))
         (if (eq (plist-get result :status) 'ok)

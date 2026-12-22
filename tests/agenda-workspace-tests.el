@@ -141,11 +141,11 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        "** WORKING [#B] 3516: Other task :TASK:\n"
        ":PROPERTIES:\n:ID: task-2\n"
        ":DIR: " dir "\n:AGENT: omp\n:AGENT_TOKEN: tok-2\n:END:\n"))
-    (let* ((bad (agenda-workspace-execute
+    (let* ((bad (agenda-workspace-run
                  '(:operation note :id "task-1" :token "wrong" :text "nope")))
            (long-text (concat "Root cause https://github.com/example/repo/pull/34\n"
                               (make-string 1700 ?x)))
-           (note (agenda-workspace-execute
+           (note (agenda-workspace-run
                   (list :operation 'note :id "task-1" :token "tok-1"
                         :text long-text))))
       (should (eq (plist-get bad :status) 'blocked))
@@ -156,14 +156,14 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
         (should (string-match-p "\\[AI:omp\\] \\[analysis\\]" text))
         (should (string-match-p "pull/34" text))
         (should (> (length text) 1800)))
-      (let ((progress (agenda-workspace-execute
+      (let ((progress (agenda-workspace-run
                        '(:operation progress :id "task-1" :token "tok-1"
                          :text "line one\nline two"))))
         (should (eq (plist-get progress :status) 'ok))
         (should (plist-get (plist-get progress :data) :flagged))
         (should (equal (plist-get (plist-get progress :data) :flagging-note)
                        "line one\\nline two")))
-      (let ((decide (agenda-workspace-execute
+      (let ((decide (agenda-workspace-run
                      '(:operation decide :id "task-1" :token "tok-1"
                        :text "Need user choice"))))
         (should (eq (plist-get decide :status) 'ok))
@@ -184,11 +184,11 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
                                           (plist-get note :text)))
                         (skill-org-log-notes)))))
           (kill-buffer buffer)))
-      (let ((after (agenda-workspace-execute
+      (let ((after (agenda-workspace-run
                     '(:operation note :id "task-1" :token "tok-1"
                       :text "too late"))))
         (should (eq (agenda-workspace-tests-error-code after) 'conflict)))
-      (let ((complete (agenda-workspace-execute
+      (let ((complete (agenda-workspace-run
                        '(:operation complete :id "task-2" :token "tok-2"
                          :text "Result text"))))
         (should (eq (plist-get complete :status) 'ok))
@@ -197,7 +197,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
         (should-not (plist-get (plist-get complete :data) :flagging-note))
         (should (string-match-p "\\[AI:omp\\] \\[result\\]"
                                 (agenda-workspace-tests-file-text file))))
-      (let ((listed (agenda-workspace-execute '(:operation list :tags ("BUG")))))
+      (let ((listed (agenda-workspace-run '(:operation list :tags ("BUG")))))
         (should (eq (plist-get listed :status) 'ok))
         (should (= (plist-get listed :count) 1))
         (let ((task (car (plist-get listed :data))))
@@ -215,12 +215,12 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        ":DIR: " dir "\n:AGENT: omp\n:AGENT_TOKEN: old-token\n"
        ":THEFLAGGINGNOTE: Need input\n:END:\n"))
     (let ((unauthorized
-           (agenda-workspace-execute
+           (agenda-workspace-run
             '(:operation answer :id "task-decide" :text "Use option B"))))
       (should (eq (agenda-workspace-tests-error-code unauthorized)
                   'authorization-required)))
     (let* ((result
-            (agenda-workspace-execute
+            (agenda-workspace-run
              '(:operation answer :id "task-decide" :text "Use option B"
                :authorization explicit)))
            (data (plist-get result :data)))
@@ -241,11 +241,11 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
            (should (null (skill-org-log-notes)))))
         (kill-buffer buffer))
       (let ((second
-             (agenda-workspace-execute
+             (agenda-workspace-run
               '(:operation answer :id "task-decide" :text "again"
                 :authorization explicit))))
         (should (eq (agenda-workspace-tests-error-code second) 'conflict)))
-      (let* ((listed (agenda-workspace-execute '(:operation list)))
+      (let* ((listed (agenda-workspace-run '(:operation list)))
              (task (seq-find (lambda (item)
                                (equal (plist-get item :id) "task-decide"))
                              (plist-get listed :data))))
@@ -306,7 +306,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
                   (agenda-workspace-tests-start-at-point file "^\\*\\* WORKING ")
                   :type 'user-error)
                  (let ((complete
-                        (agenda-workspace-execute
+                        (agenda-workspace-run
                          (list :operation 'complete :id "task-3856"
                                :token token :text "finished"))))
                  (should (eq (plist-get complete :status) 'ok)))
@@ -602,8 +602,8 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
           (set-marker (cdr entry) nil))))))
 
 (ert-deftest agenda-workspace-schema-and-describe ()
-  (let ((description (agenda-workspace-execute '(:operation describe)))
-        (unknown (agenda-workspace-execute '(:operation unknown))))
+  (let ((description (agenda-workspace-run '(:operation describe)))
+        (unknown (agenda-workspace-run '(:operation unknown))))
     (should (eq (plist-get description :status) 'ok))
     (let ((operations (plist-get (plist-get description :data) :operations)))
       (dolist (operation '(preflight list describe note progress
@@ -621,20 +621,20 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        ":PROPERTIES:\n:ID: workflow-task\n:DIR: " dir "\n"
        ":AGENT: omp\n:AGENT_TOKEN: workflow-token\n:END:\n"))
     (let* ((note (skill-tests-workflow-call
-                  #'agenda-workspace-execute
+                  #'agenda-workspace-run
                   '(:operation note :id "workflow-task"
                     :token "workflow-token"
                     :text "analysis https://example.com/spec")))
            (progress (skill-tests-workflow-call
-                      #'agenda-workspace-execute
+                      #'agenda-workspace-run
                       '(:operation progress :id "workflow-task"
                         :token "workflow-token" :text "halfway")))
            (decide (skill-tests-workflow-call
-                    #'agenda-workspace-execute
+                    #'agenda-workspace-run
                     '(:operation decide :id "workflow-task"
                       :token "workflow-token" :text "choose approach")))
            (answer (skill-tests-workflow-call
-                    #'agenda-workspace-execute
+                    #'agenda-workspace-run
                     '(:operation answer :id "workflow-task"
                       :text "choose B" :authorization explicit))))
       (should (eq (plist-get note :status) 'ok))
@@ -770,12 +770,12 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
 
 (ert-deftest agenda-workspace-preflight-checks-agenda-files ()
   (agenda-workspace-tests-with-file
-    (let ((ok (agenda-workspace-execute '(:operation preflight))))
+    (let ((ok (agenda-workspace-run '(:operation preflight))))
       (should (eq (plist-get ok :status) 'ok))
       (should (equal (plist-get (plist-get ok :data) :files)
                      (list (expand-file-name file)))))
     (let ((org-agenda-files (list (expand-file-name "missing.org" dir))))
-      (let ((blocked (agenda-workspace-execute '(:operation preflight))))
+      (let ((blocked (agenda-workspace-run '(:operation preflight))))
         (should (eq (plist-get blocked :status) 'blocked))
         (should (plist-get (plist-get blocked :data) :errors))))))
 
