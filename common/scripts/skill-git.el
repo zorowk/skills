@@ -6,7 +6,7 @@
 (require 'rx)
 (require 'seq)
 
-(defconst skill-git-api-version 1
+(defconst skill-git-api-version 2
   "Support API level required by current self-loading facades.
 Raise this level when a facade needs a newer validation or execution contract.")
 
@@ -325,6 +325,165 @@ it out of the rendered message while still validating that it was supplied."
           :subject (car (split-string message "\n"))
           :message message
           :paths relative-paths)))
+
+(defun skill-git-fetch-origin (root &optional remote)
+  "Fetch REMOTE in ROOT, defaulting to origin, and return t."
+  (let* ((name (or remote "origin"))
+         (default-directory (skill-git-root root)))
+    (skill-git--single-line name "REMOTE")
+    (unless (zerop (magit-call-git "fetch" name))
+      (error "Git fetch failed for remote %s in %s" name default-directory)))
+  t)
+
+(defun skill-git-default-branch (root &optional remote)
+  "Return the default branch name tracked by REMOTE in ROOT.
+
+Read `refs/remotes/<remote>/HEAD` with `git symbolic-ref`; do not guess a
+default branch when it is missing."
+  (let* ((name (or remote "origin"))
+         (default-directory (skill-git-root root))
+         (prefix (concat "refs/remotes/" name "/"))
+         (full (magit-git-string "symbolic-ref" "--quiet" (concat prefix "HEAD"))))
+    (skill-git--single-line name "REMOTE")
+    (unless (and (stringp full) (string-prefix-p prefix full))
+      (error "Default branch is unavailable: %s/HEAD is not set in %s"
+             name default-directory))
+    (let ((branch (substring full (length prefix))))
+      (skill-git--single-line branch "DEFAULT-BRANCH")
+      branch)))
+
+(defun skill-git-branch-exists-p (root branch)
+  "Return non-nil when local BRANCH exists in repository ROOT."
+  (let ((default-directory (skill-git-root root)))
+    (skill-git--single-line branch "BRANCH")
+    (magit-git-success "show-ref" "--verify" "--quiet"
+                       (concat "refs/heads/" branch))))
+
+(defun skill-git--canonical-path (path)
+  "Return PATH as an absolute directory name without trailing symlink ambiguity."
+  (file-name-as-directory
+   (file-truename (expand-file-name (directory-file-name path)))))
+
+(defun skill-git-worktree-list (root)
+  "Return registered Git worktrees for repository ROOT.
+
+Each entry is a plist with :path, :head, :branch, :bare, :detached,
+:locked, and :prunable fields.  Paths use directory form."
+  (let ((default-directory (skill-git-root root)))
+    (let (entries current)
+      (dolist (line (append (magit-git-lines "worktree" "list" "--porcelain")
+                            '("")))
+        (cond
+         ((string-empty-p line)
+          (when current
+            (push current entries)
+            (setq current nil)))
+         ((string-prefix-p "worktree " line)
+          (setq current
+                (list :path (skill-git--canonical-path
+                             (substring line (length "worktree "))))))
+         ((string-prefix-p "HEAD " line)
+          (setq current (append current
+                                (list :head (substring line (length "HEAD "))))))
+         ((string-prefix-p "branch " line)
+          (let ((ref (substring line (length "branch "))))
+            (setq current
+                  (append current
+                          (list :branch
+                                (if (string-prefix-p "refs/heads/" ref)
+                                    (substring ref (length "refs/heads/"))
+                                  ref))))))
+         ((member line '("bare" "detached" "locked" "prunable"))
+          (setq current
+                (append current
+                        (list (intern (concat ":" line)) t))))))
+      (nreverse entries))))
+
+(defun skill-git-worktree-entry (root path)
+  "Return the registered worktree entry for PATH in repository ROOT, or nil."
+  (let ((canonical (skill-git--canonical-path path)))
+    (seq-find (lambda (entry)
+                (equal canonical (plist-get entry :path)))
+              (skill-git-worktree-list root))))
+
+(defun skill-git-worktree-valid-p (root path branch)
+  "Return non-nil when PATH is a live ROOT worktree on local BRANCH."
+  (let ((canonical (skill-git--canonical-path path))
+        (entry (skill-git-worktree-entry root path)))
+    (and entry
+         (file-directory-p canonical)
+         (equal branch (plist-get entry :branch))
+         (not (plist-get entry :prunable))
+         (not (plist-get entry :detached)))))
+
+(defun skill-git-worktree-prune (root)
+  "Prune stale worktree registrations in repository ROOT."
+  (let ((default-directory (skill-git-root root)))
+    (unless (zerop (magit-call-git "worktree" "prune"))
+      (error "Git worktree prune failed in %s" default-directory)))
+  t)
+
+(defun skill-git-worktree-ensure (root path branch base)
+  "Ensure repository ROOT has worktree PATH checked out on BRANCH.
+
+Reuse an existing valid worktree.  Otherwise create PATH on BASE, reusing
+an existing local BRANCH when present.  Refuse an existing non-matching
+path instead of overwriting it."
+  (let* ((git-root (skill-git-root root))
+         (canonical (skill-git--canonical-path path))
+         (default-directory git-root))
+    (skill-git--single-line branch "BRANCH")
+    (unless (string-match-p "\\`[A-Za-z0-9][A-Za-z0-9._/-]*\\'" branch)
+      (error "Unsafe Git branch name: %S" branch))
+    (cond
+     ((skill-git-worktree-valid-p git-root canonical branch)
+      (list :path canonical :branch branch :reused t :created nil))
+     ((file-exists-p canonical)
+      (error "Worktree path already exists but is not this task's worktree: %s"
+             canonical))
+     (t
+      (when (skill-git-worktree-entry git-root canonical)
+        (skill-git-worktree-prune git-root))
+      (let ((existing-branch (skill-git-branch-exists-p git-root branch)))
+        (cond
+         (existing-branch
+          (unless (zerop (magit-call-git "worktree" "add" canonical branch))
+            (error "Git worktree add failed for branch %s at %s"
+                   branch canonical)))
+         (t
+          (skill-git--single-line base "BASE")
+          (unless (string-match-p "\\`[A-Za-z0-9][A-Za-z0-9._/-]*\\'" base)
+            (error "Unsafe Git base ref: %S" base))
+          (unless (zerop (magit-call-git "worktree" "add" "-b" branch
+                                         canonical base))
+            (error "Git worktree add failed for %s from %s at %s"
+                   branch base canonical))))
+        (list :path canonical :branch branch
+              :base (and (not existing-branch) base)
+              :reused nil :created t))))))
+
+(defun skill-git-source-repositories (directory)
+  "Return source Git repositories directly owned by DIRECTORY.
+
+When DIRECTORY itself has a `.git' directory, return only DIRECTORY.
+Otherwise inspect DIRECTORY's direct subdirectories and include those with
+a `.git' directory.  Git worktrees have a `.git' file and are excluded."
+  (let* ((expanded (skill-git--canonical-path directory))
+         (own-git (expand-file-name ".git" expanded)))
+    (unless (file-directory-p expanded)
+      (error "Directory does not exist: %s" expanded))
+    (cond
+     ((file-directory-p own-git)
+      (list expanded))
+     (t
+      (let (repositories)
+        (dolist (child (directory-files expanded t))
+          (unless (member (file-name-nondirectory (directory-file-name child))
+                          '("." ".."))
+            (when (and (file-directory-p child)
+                       (file-directory-p (expand-file-name ".git" child)))
+              (push (skill-git--canonical-path child) repositories))))
+        (nreverse repositories))))))
 
 (defun skill-git-push (root)
   "Push ROOT's current branch and verify its configured upstream."
