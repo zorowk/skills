@@ -88,8 +88,8 @@ project、scope、Eglot/Eldoc、少量 xref 定义和已有 Flymake 诊断。它
 用户自己维护 Org agenda 任务；在 `org-agenda` 中按 `W` 可对当前 TODO 条目
 启动 agent-shell 并发送条目内容（由 Emacs 通过 agenda marker 与 Org API 直接取得内容，
 不要求 agent 读取文件、调用外部命令或解析文档）。任务在独立 agent-shell 会话中执行并
-回写 LOGBOOK、flagging note 与 `REVIEW`/`DECIDING` 状态；`C-c C-j` 跳转会话，
-`C-c C-r` 回答 `DECIDING` 任务。它不自动创建任务，不自动 commit/push，也不自动把任务
+回写关键结论到 LOGBOOK、临时沟通到 flagging note 与 `REVIEW`/`DECIDING` 状态；
+`C-c C-j` 跳转会话，`C-c C-r` 回答 `DECIDING` 任务，会话恢复交给 agent-shell。它不自动创建任务，不自动 commit/push，也不自动把任务
 标为 `DONE`。任务端和聊天端都通过 `emacsclient --eval` 调用 Elisp facade，没有外部
 `taskctl` 命令。配置与数据约定见[工作流说明](agenda-workspace/references/workflow.org)。
 

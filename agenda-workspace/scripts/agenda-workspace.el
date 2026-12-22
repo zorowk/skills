@@ -77,8 +77,6 @@
 (declare-function skill-org-add-note "../../common/scripts/skill-org"
                   (text &optional prefix))
 (declare-function skill-org-log-notes "../../common/scripts/skill-org" ())
-(declare-function skill-org-note-at-or-after-p "../../common/scripts/skill-org"
-                  (note marker-timestamp))
 (declare-function skill-org-flagging-note "../../common/scripts/skill-org" ())
 (declare-function skill-org-set-flagging-note "../../common/scripts/skill-org" (text))
 (declare-function skill-org-clear-flagging-note "../../common/scripts/skill-org" ())
@@ -122,31 +120,31 @@
               :summary "Return operation names or one complete schema."
               :optional (:target))
     (note :closed t
-          :summary "Append an AI analysis note to a WORKING task."
+          :summary "Append a durable analysis conclusion note to the task LOGBOOK."
           :required (:id :token :text)
           :types ((:id non-empty-string) (:token non-empty-string)
                   (:text non-empty-string))
           :effects (:mutated))
     (progress :closed t
-              :summary "Update the flagging note of a WORKING task."
+              :summary "Replace the flagging note with a temporary progress summary."
               :required (:id :token :text)
               :types ((:id non-empty-string) (:token non-empty-string)
                   (:text non-empty-string))
               :effects (:mutated))
     (decide :closed t
-            :summary "Record an agent decision and enter DECIDING for user input."
+            :summary "Enter DECIDING and store a question for the user in the flagging note."
             :required (:id :token :text)
             :types ((:id non-empty-string) (:token non-empty-string)
                     (:text non-empty-string))
             :effects (:mutated))
     (complete :closed t
-              :summary "Record the agent's final result and enter REVIEW."
+              :summary "Append the final result note to the LOGBOOK and enter REVIEW."
               :required (:id :token :text)
               :types ((:id non-empty-string) (:token non-empty-string)
                       (:text non-empty-string))
               :effects (:mutated))
     (answer :closed t
-            :summary "Record a user answer to a DECIDING task and return it to TODO."
+            :summary "Store the user's answer in the flagging note and return the task to TODO."
             :required (:id :text :authorization)
             :types ((:id non-empty-string) (:text non-empty-string))
             :choices ((:authorization explicit))
@@ -182,7 +180,6 @@ directory entries keep Org's semantics; no second file list is maintained."
             (list :dir (org-entry-get nil "DIR")
                   :agent (org-entry-get nil "AGENT")
                   :session (org-entry-get nil "AGENT_SESSION")
-                  :resume (org-entry-get nil "AGENT_RESUME")
                   :flagged (and (member "FLAGGED" tags) t)
                   :flagging-note (org-entry-get nil "THEFLAGGINGNOTE")
                   :file (cdr (assq 'file item))
@@ -272,12 +269,12 @@ saving.  Return FN's value."
     (agenda-workspace-runner--task-settled id token)))
 
 (defun agenda-workspace--note (id token text)
-  "Append TEXT as an AI analysis note to task ID under TOKEN."
+  "Append TEXT as an analysis conclusion note to task ID under TOKEN."
   (agenda-workspace--mutate
    id
    (lambda ()
      (let ((agent (agenda-workspace--working-context id token)))
-       (skill-org-add-note text (format "[AI:%s] [分析] " agent))
+       (skill-org-add-note text (format "[AI:%s] [analysis] " agent))
        (agenda-workspace--snapshot)))))
 
 (defun agenda-workspace--progress (id token text)
@@ -290,27 +287,26 @@ saving.  Return FN's value."
      (agenda-workspace--snapshot))))
 
 (defun agenda-workspace--decide (id token text)
-  "Record decision TEXT, enter DECIDING and flag task ID under TOKEN."
+  "Store TEXT as the user question in the flagging note and enter DECIDING."
   (let ((snapshot
          (agenda-workspace--mutate
           id
           (lambda ()
-            (let ((agent (agenda-workspace--working-context id token)))
-              (skill-org-add-note text (format "[AI:%s] [决策] " agent))
-              (org-todo "DECIDING")
-              (skill-org-set-flagging-note text)
-              (agenda-workspace--snapshot))))))
+            (agenda-workspace--working-context id token)
+            (org-todo "DECIDING")
+            (skill-org-set-flagging-note text)
+            (agenda-workspace--snapshot)))))
     (agenda-workspace--task-settled id token)
     snapshot))
 
 (defun agenda-workspace--complete (id token text)
-  "Record final result TEXT, enter REVIEW and clear flags for task ID."
+  "Append final result TEXT to LOGBOOK, enter REVIEW and clear flags for task ID."
   (let ((snapshot
          (agenda-workspace--mutate
           id
           (lambda ()
             (let ((agent (agenda-workspace--working-context id token)))
-              (skill-org-add-note text (format "[AI:%s] [结果] " agent))
+              (skill-org-add-note text (format "[AI:%s] [result] " agent))
               (org-todo "REVIEW")
               (skill-org-clear-flagging-note)
               (agenda-workspace--snapshot))))))
@@ -318,10 +314,11 @@ saving.  Return FN's value."
     snapshot))
 
 (defun agenda-workspace--answer (id text)
-  "Write human answer TEXT to DECIDING task ID and return it to TODO.
+  "Store human answer TEXT in DECIDING task ID's flagging note, return to TODO.
 
-Record the answer note's timestamp in AGENT_RESUME so the next dispatch
-knows this TODO is an answered decision waiting for session resume."
+Temporary conversation stays in the flagging note instead of LOGBOOK; the
+agent-shell session keeps the conversation history and the next dispatch
+resumes it by AGENT_SESSION."
   (agenda-workspace--mutate
    id
    (lambda ()
@@ -332,10 +329,18 @@ knows this TODO is an answered decision waiting for session resume."
           (format "Task %s is %s, not DECIDING" id (or state "unmanaged"))
           :target-type 'agenda-task :target id
           :retry 'never :required-action 'refresh-state))
-       (let ((timestamp (skill-org-add-note text nil)))
-         (org-entry-put nil "AGENT_RESUME" timestamp)
+       (let* ((previous (skill-org-flagging-note))
+              (previous (and (stringp previous)
+                             (not (string-empty-p (string-trim previous)))
+                             (replace-regexp-in-string
+                              "\\\\n" "\n" (string-trim previous))))
+              (entry (format "User answer: %s" text))
+              (note (if previous
+                        (concat previous "\n\n" entry)
+                      entry)))
+         (skill-org-set-flagging-note note)
          (org-entry-delete nil "AGENT_TOKEN")
-         (skill-org-clear-flagging-note)
+         (org-entry-delete nil "AGENT_RESUME")
          (org-todo "TODO")
          (agenda-workspace--snapshot))))))
 
@@ -350,14 +355,12 @@ Do nothing when the task already left WORKING or token no longer matches."
          (lambda ()
            (let ((state (org-get-todo-state))
                  (actual (org-entry-get nil "AGENT_TOKEN")))
-             (when (and (equal state "WORKING")
-                        (stringp actual)
-                        (equal actual token))
-               (let ((agent (or (org-entry-get nil "AGENT") agenda-workspace-default-agent)))
-                 (skill-org-add-note reason (format "[AI:%s] [决策] " agent))
-                 (org-todo "DECIDING")
-                 (skill-org-set-flagging-note reason)
-                 (agenda-workspace--snapshot))))))
+            (when (and (equal state "WORKING")
+                       (stringp actual)
+                       (equal actual token))
+              (org-todo "DECIDING")
+              (skill-org-set-flagging-note reason)
+              (agenda-workspace--snapshot)))))
         t)
     (error nil)))
 
@@ -404,11 +407,34 @@ text parse."
   "Return non-nil when NOTE text starts with an AI agent marker."
   (string-match-p "\\`\\[AI:[^]]+\\]" (or (plist-get note :text) "")))
 
-(defun agenda-workspace--prompt (id token context &optional resume-marker)
-  "Build the task execution prompt for ID under TOKEN and CONTEXT.
+(defun agenda-workspace--prompt-commands (id token)
+  "Return English facade call templates for ID under TOKEN."
+  (let ((facade agenda-workspace--facade-file))
+    (format
+     (concat
+      "Call the facade with emacsclient --eval and wait for the result; do not claim success on failure.\n"
+      "Task ID: %s\n"
+      "Token: %s\n\n"
+      "Analysis conclusion (durable LOGBOOK note):\n"
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote note) :id \"%s\" :token \"%s\" :text \"analysis conclusion\")))'\n\n"
+      "Progress (temporary flagging note):\n"
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote progress) :id \"%s\" :token \"%s\" :text \"progress summary\")))'\n\n"
+      "Decision or question for the user (temporary flagging note):\n"
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote decide) :id \"%s\" :token \"%s\" :text \"question for the user\")))'\n\n"
+      "Completion (final result kept in LOGBOOK):\n"
+      "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote complete) :id \"%s\" :token \"%s\" :text \"final result\")))'")
+     id token
+     facade id token
+     facade id token
+     facade id token
+     facade id token)))
 
-When RESUME-MARKER is non-nil, include only notes at or after that timestamp
-as the fresh user answer and new agent records for a resumed session."
+(defun agenda-workspace--prompt (id token context &optional resuming)
+  "Build the English task prompt for ID under TOKEN and CONTEXT.
+
+When RESUMING is non-nil, agent-shell restores the session history itself;
+this prompt only adds the task identity, the pending flagging note, the
+execution rules, and the facade call templates."
   (org-back-to-heading t)
   (let* ((title (org-get-heading t t t t))
          (priority (org-entry-get nil "PRIORITY"))
@@ -418,74 +444,81 @@ as the fresh user answer and new agent records for a resumed session."
          (dir (org-entry-get nil "DIR"))
          (body (agenda-workspace--entry-body))
          (notes (skill-org-log-notes))
-         (selected-notes
-          (if resume-marker
-              (seq-filter
-               (lambda (note)
-                 (condition-case nil
-                     (skill-org-note-at-or-after-p note resume-marker)
-                   (error t)))
-               notes)
-            notes))
-         (all-user-notes (seq-remove #'agenda-workspace--ai-note-p notes))
-         (user-notes (seq-remove #'agenda-workspace--ai-note-p selected-notes))
-         (user-notes (or user-notes
-                         (and resume-marker
-                              (last all-user-notes)
-                              (list (car (last all-user-notes))))))
-         (ai-notes (seq-filter #'agenda-workspace--ai-note-p selected-notes))
+         (user-notes (seq-remove #'agenda-workspace--ai-note-p notes))
+         (ai-notes (seq-filter #'agenda-workspace--ai-note-p notes))
+         (flag-note (skill-org-flagging-note))
+         (flag-note (and (stringp flag-note)
+                         (not (string-empty-p (string-trim flag-note)))
+                         (replace-regexp-in-string
+                          "\\\\n" "\n" (string-trim flag-note))))
          (worktrees (plist-get context :worktrees))
          (document-only (plist-get context :document-only))
-         (lines
-          (delq nil
-                (list
-                 (format "你是 Org 任务 %s 的执行 agent。" id)
-                 (format "标题：%s" title)
-                 (when priority (format "优先级：%s" priority))
-                 (when tags (format "标签：%s" (string-join tags ", ")))
-                 (when scheduled (format "计划时间：%s" scheduled))
-                 (when deadline (format "截止时间：%s" deadline))
-                 (format "任务目录（DIR）：%s" dir)
-                 (if worktrees
-                     (concat "仓库与 worktree 映射：\n"
-                             (mapconcat
-                              (lambda (entry)
-                                (format "- 仓库：%s\n  worktree：%s"
-                                        (plist-get entry :repository)
-                                        (plist-get entry :worktree)))
-                              worktrees "\n"))
-                   (if document-only
-                       "此任务不含 Git 仓库：只读使用任务目录，不要修改其中的文件。"
-                     "未发现 Git 仓库。"))
-                 (when body (concat "任务说明：\n" body))
-                 (when user-notes
-                   (concat (if resume-marker
-                               "最新用户回答与新增人工笔记："
-                             "用户分析：")
-                           "\n"
-                           (mapconcat
-                            (lambda (note)
-                              (format "[%s]\n%s"
-                                      (plist-get note :timestamp)
-                                      (plist-get note :text)))
-                            user-notes "\n\n")))
-                 (when ai-notes
-                   (concat "之前的 agent 记录：\n"
-                           (mapconcat
-                            (lambda (note)
-                              (format "[%s]\n%s"
-                                      (plist-get note :timestamp)
-                                      (plist-get note :text)))
-                            ai-notes "\n\n")))
-                 "执行规则：\n- 禁止直接修改 Org 文件；所有状态与记录必须通过下面的 Elisp facade 写入。\n- 禁止 commit、push、合并或重置源仓库。\n- 代码任务只允许修改上面列出的 worktree，不要修改源仓库或任务目录外的文件；纯文档任务只读。\n- 每轮结束前必须成功调用一次 decide 或 complete；只有 decide 用于需要用户回答的决策。"
-                 (format
-                  "通过 emacsclient --eval 调用 facade（同步等待返回；输出失败时不要假装成功）：\n任务 ID：%s\nToken：%s\n\n注意（分析）：\nemacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote note) :id \"%s\" :token \"%s\" :text \"分析内容\")))'\n\n进度（flagging note）：\nemacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote progress) :id \"%s\" :token \"%s\" :text \"进度摘要\")))'\n\n决策（需要用户回答）：\nemacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote decide) :id \"%s\" :token \"%s\" :text \"决策内容\")))'\n\n完成（结果）：\nemacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-execute (list :operation (quote complete) :id \"%s\" :token \"%s\" :text \"最终结论\")))'"
-                  id token
-                  agenda-workspace--facade-file id token
-                  agenda-workspace--facade-file id token
-                  agenda-workspace--facade-file id token
-                  agenda-workspace--facade-file id token)))))
-    (string-join (delq nil lines) "\n\n")))
+         (rules
+          (concat
+           "Execution rules:\n"
+           "- Do not edit Org files directly; write all state and records through the Elisp facade below.\n"
+           "- Do not commit, push, merge, or reset the source repository.\n"
+           "- For code tasks only modify the listed worktrees; never touch the source repository or files outside the task directory. Pure document tasks are read-only.\n"
+           "- End every turn by successfully calling `decide` or `complete` (use `decide` only when you need an answer from the user).\n"
+           "- Keep temporary progress and questions in the flagging note with `progress`/`decide`; use `note` only for durable analysis conclusions in LOGBOOK, and `complete` for the final result.")))
+    (if resuming
+        (string-join
+         (delq nil
+               (list
+                (format "Resuming the existing agent-shell session for Org task %s." id)
+                (format "Title: %s" title)
+                (format "Task directory (DIR): %s" dir)
+                (if flag-note
+                    (format "Pending communication in the flagging note:\n%s"
+                            flag-note)
+                  "No pending user message in the flagging note. Continue from the restored session history.")
+                rules
+                (agenda-workspace--prompt-commands id token)))
+         "\n\n")
+      (string-join
+       (delq nil
+             (list
+              (format "You are the execution agent for Org task %s." id)
+              (format "Title: %s" title)
+              (when priority (format "Priority: %s" priority))
+              (when tags (format "Tags: %s" (string-join tags ", ")))
+              (when scheduled (format "Scheduled: %s" scheduled))
+              (when deadline (format "Deadline: %s" deadline))
+              (format "Task directory (DIR): %s" dir)
+              (if worktrees
+                  (concat "Repositories and worktrees:\n"
+                          (mapconcat
+                           (lambda (entry)
+                             (format "- repository: %s\n  worktree: %s"
+                                     (plist-get entry :repository)
+                                     (plist-get entry :worktree)))
+                           worktrees "\n"))
+                (if document-only
+                    "This task has no Git repository: use the task directory read-only and do not modify its files."
+                  "No Git repository was found."))
+              (when body (concat "Task description:\n" body))
+              (when flag-note
+                (format "Pending communication in the flagging note:\n%s"
+                        flag-note))
+              (when user-notes
+                (concat "User analysis and notes:\n"
+                        (mapconcat
+                         (lambda (note)
+                           (format "[%s]\n%s"
+                                   (plist-get note :timestamp)
+                                   (plist-get note :text)))
+                         user-notes "\n\n")))
+              (when ai-notes
+                (concat "Previous agent LOGBOOK records:\n"
+                        (mapconcat
+                         (lambda (note)
+                           (format "[%s]\n%s"
+                                   (plist-get note :timestamp)
+                                   (plist-get note :text)))
+                         ai-notes "\n\n")))
+              rules
+              (agenda-workspace--prompt-commands id token)))
+       "\n\n"))))
 
 (defun agenda-workspace--task-state (id)
   "Return Org TODO state for task ID, or nil when unavailable."

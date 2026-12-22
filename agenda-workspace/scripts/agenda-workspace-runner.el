@@ -28,13 +28,14 @@
 (declare-function agenda-workspace--files "agenda-workspace" ())
 (declare-function agenda-workspace--mutate "agenda-workspace" (id fn))
 (declare-function agenda-workspace--prompt "agenda-workspace"
-                  (id token context &optional resume-marker))
+                  (id token context &optional resuming))
 (declare-function agenda-workspace--fail-task "agenda-workspace"
                   (id token reason))
 (declare-function agenda-workspace--task-state "agenda-workspace" (id))
 (declare-function skill-org-save "skill-org" ())
 (declare-function skill-org-add-note "skill-org" (text &optional prefix))
 (declare-function skill-org-set-flagging-note "skill-org" (text))
+(declare-function skill-org-clear-flagging-note "skill-org" ())
 (declare-function skill-org-refresh-agenda "skill-org" ())
 (declare-function skill-org-id-markers "skill-org" (id files))
 (declare-function skill-git-source-repositories "skill-git" (directory))
@@ -89,9 +90,9 @@
                          name
                        (intern (downcase (string-trim name))))))
     (unless (require 'agent-shell nil t)
-      (error "agent-shell 不可用"))
+      (error "agent-shell is unavailable"))
     (or (agent-shell--resolve-config-designator designator)
-        (error "agent 未配置或不可用：%s" name))))
+        (error "Agent is not configured or unavailable: %s" name))))
 
 (defun agenda-workspace-runner--new-shell (config cwd)
   "Start a new background agent-shell with CONFIG in CWD and return its buffer."
@@ -140,39 +141,35 @@ create it inside DIR named <repo>-<suffix>."
          (dir-raw (org-entry-get nil "DIR"))
          (agent-raw (or (org-entry-get nil "AGENT")
                         agenda-workspace-default-agent))
-         (resume (org-entry-get nil "AGENT_RESUME"))
          (session (org-entry-get nil "AGENT_SESSION")))
     (let ((bug (member "BUG" tags))
           (task (member "TASK" tags)))
       (unless (or (and bug (not task)) (and task (not bug)))
-        (error "任务必须且只能具有 :BUG: 或 :TASK: 之一")))
+        (error "Task must have exactly one of :BUG: or :TASK:")))
     (let ((matches (skill-org-id-markers id (agenda-workspace--files))))
       (unwind-protect
           (unless (= (length matches) 1)
-            (error "Org ID 不唯一：%s" id))
+            (error "Org ID is not unique: %s" id))
         (mapc (lambda (marker) (set-marker marker nil)) matches)))
     (unless (and (stringp dir-raw)
                  (not (string-empty-p (string-trim dir-raw))))
-      (error "缺少 :DIR: 属性"))
+      (error "Missing :DIR: property"))
     (let ((dir (expand-file-name (string-trim dir-raw))))
       (when (file-remote-p dir)
-        (error ":DIR: 必须是本地目录：%s" dir))
+        (error ":DIR: must be a local directory: %s" dir))
       (unless (file-directory-p dir)
-        (error ":DIR: 目录不存在：%s" dir))
+        (error ":DIR: directory does not exist: %s" dir))
       (setq dir-raw dir))
     (let* ((config (agenda-workspace--resolve-agent-config agent-raw))
            (actual-agent (symbol-name (map-elt config :identifier)))
            (number (agenda-workspace--task-number title))
            (names (agenda-workspace--branch-suffix tag number id))
-           (mode (if (and (stringp resume) (not (string-empty-p resume))
-                          (stringp session) (not (string-empty-p session)))
+           (mode (if (and (stringp session)
+                          (not (string-empty-p session)))
                      'resume
                    'new)))
       (list :id id :title title :tags tags :dir dir-raw
             :agent actual-agent :config config :mode mode
-            :resume (and (stringp resume)
-                         (not (string-empty-p resume))
-                         resume)
             :session (and (stringp session)
                           (not (string-empty-p session))
                           session)
@@ -187,10 +184,9 @@ create it inside DIR named <repo>-<suffix>."
             (and (= (length matches) 1) id)
           (mapc (lambda (marker) (set-marker marker nil)) matches))))))
 
-(defun agenda-workspace-runner--mark-deciding-at-point (reason agent)
-  "Move current TODO heading to DECIDING with REASON and flag it."
+(defun agenda-workspace-runner--mark-deciding-at-point (reason)
+  "Move current TODO heading to DECIDING with REASON in the flagging note."
   (atomic-change-group
-    (skill-org-add-note reason (format "[AI:%s] [决策] " agent))
     (org-todo "DECIDING")
     (skill-org-set-flagging-note reason)
     (skill-org-save))
@@ -203,6 +199,7 @@ create it inside DIR named <repo>-<suffix>."
     (atomic-change-group
       (org-entry-put nil "AGENT" (plist-get info :agent))
       (org-entry-put nil "AGENT_TOKEN" token)
+      (org-entry-delete nil "AGENT_RESUME")
       (when (eq (plist-get info :mode) 'new)
         (org-entry-delete nil "AGENT_SESSION"))
       (org-todo "WORKING")
@@ -235,7 +232,8 @@ create it inside DIR named <repo>-<suffix>."
             (if reuse
                 (progn
                   (unless (skill-git-worktree-valid-p repo path branch)
-                    (error "已有路径不是本任务的有效 worktree：%s" path))
+                    (error "Existing path is not a valid worktree for this task: %s"
+                           path))
                   (push (list :repository repo-path :worktree path
                               :branch branch :reused t :created nil)
                         worktrees))
@@ -283,13 +281,12 @@ create it inside DIR named <repo>-<suffix>."
                  agenda-workspace-runner--tasks)))))
 
 (defun agenda-workspace-runner--finalize-submit (runtime buffer session-id)
-  "Write session id, build prompt, clear resume marker, and submit in BUFFER."
+  "Write session id, build prompt, consume the flagging note, and submit in BUFFER."
   (let* ((id (plist-get runtime :id))
          (token (plist-get runtime :token))
          (info (plist-get runtime :info))
          (context (plist-get runtime :context))
-         (resume (and (eq (plist-get info :mode) 'resume)
-                      (plist-get info :resume)))
+         (resuming (eq (plist-get info :mode) 'resume))
          (prompt nil))
     (setq prompt
           (agenda-workspace--mutate
@@ -302,12 +299,13 @@ create it inside DIR named <repo>-<suffix>."
                             (equal actual token))
                  (skill-runtime-signal
                   'skill-runtime-conflict
-                  (format "任务 %s 已离开 WORKING 或 token 已过期" id)
+                  (format "Task %s left WORKING or its token is stale" id)
                   :target-type 'agenda-task :target id
                   :retry 'never :required-action 'refresh-state))
-               (let ((text (agenda-workspace--prompt id token context resume)))
+               (let ((text (agenda-workspace--prompt id token context resuming)))
                  (org-entry-put nil "AGENT_SESSION" session-id)
                  (org-entry-delete nil "AGENT_RESUME")
+                 (skill-org-clear-flagging-note)
                  text)))))
     (agent-shell--insert-to-shell-buffer
      :shell-buffer buffer :text prompt :submit t :no-focus t)
@@ -329,7 +327,7 @@ create it inside DIR named <repo>-<suffix>."
             (let ((session-id (agent-shell-session-id :shell-buffer buffer)))
               (unless (and (stringp session-id)
                            (not (string-empty-p session-id)))
-                (error "agent-shell 未返回 session id"))
+                (error "agent-shell did not return a session id"))
               (agenda-workspace-runner--finalize-submit
                (gethash id agenda-workspace-runner--tasks)
                buffer session-id))
@@ -341,7 +339,8 @@ create it inside DIR named <repo>-<suffix>."
         (error
          (agenda-workspace-runner--fail-runtime
           id token
-          (format "准备会话失败：%s" (error-message-string err))))))))
+          (format "Failed to prepare the session: %s"
+                  (error-message-string err))))))))
 
 (defun agenda-workspace-runner--fail-runtime (id token reason)
   "Fail task ID under TOKEN into DECIDING with REASON and drop runtime."
@@ -361,7 +360,7 @@ create it inside DIR named <repo>-<suffix>."
                (memq (plist-get runtime :phase) '(starting restoring)))
       (let ((buffer (plist-get runtime :buffer)))
         (agenda-workspace-runner--fail-runtime
-         id token "agent-shell 初始化超时")
+         id token "agent-shell initialization timed out")
         (when (and (buffer-live-p buffer)
                    (not (minibufferp buffer)))
           (ignore-errors (kill-buffer buffer)))))))
@@ -386,7 +385,7 @@ create it inside DIR named <repo>-<suffix>."
                (equal token (plist-get runtime :token))
                (eq (plist-get runtime :phase) 'running))
       (agenda-workspace-runner--fail-runtime
-       id token "agent 结束本轮但未调用 decide 或 complete"))))
+       id token "agent ended its turn without calling decide or complete"))))
 
 (defun agenda-workspace-runner--on-clean-up (id token)
   "Handle agent-shell clean-up event for task ID under TOKEN."
@@ -395,7 +394,7 @@ create it inside DIR named <repo>-<suffix>."
       (agenda-workspace-runner--cancel-timer (plist-get runtime :timer))
       (agenda-workspace-runner--cancel-timer (plist-get runtime :settle-timer))
       (remhash id agenda-workspace-runner--tasks)
-      (agenda-workspace--fail-task id token "agent-shell buffer 已关闭")
+      (agenda-workspace--fail-task id token "agent-shell buffer was closed")
       (agenda-workspace-runner--refresh-modeline))))
 
 (defun agenda-workspace-runner--subscribe (buffer id token info)
@@ -415,7 +414,7 @@ create it inside DIR named <repo>-<suffix>."
      :shell-buffer buffer :event 'error
      :on-event (lambda (_event)
                  (agenda-workspace-runner--fail-runtime
-                  id token "agent-shell 报告错误")))
+                  id token "agent-shell reported an error")))
     (agent-shell-subscribe-to
      :shell-buffer buffer :event 'clean-up
      :on-event (lambda (_event)
@@ -436,7 +435,7 @@ create it inside DIR named <repo>-<suffix>."
                   (agenda-workspace-runner--new-shell
                    (plist-get info :config) cwd))))
           (unless (buffer-live-p buffer)
-            (error "agent-shell 未返回有效 buffer"))
+            (error "agent-shell did not return a live buffer"))
           (let ((runtime (gethash id agenda-workspace-runner--tasks)))
             (when (and runtime (equal token (plist-get runtime :token)))
               (puthash id (plist-put runtime :buffer buffer)
@@ -448,7 +447,7 @@ create it inside DIR named <repo>-<suffix>."
             (agenda-workspace-runner--on-ready id token buffer))
           (list :status 'started :reason nil))
       (error
-       (let ((reason (format "启动 agent-shell 失败：%s"
+       (let ((reason (format "Failed to start agent-shell: %s"
                              (error-message-string err))))
          (agenda-workspace-runner--fail-runtime id token reason)
          (list :status 'deciding :reason reason))))))
@@ -487,7 +486,7 @@ create it inside DIR named <repo>-<suffix>."
                               :status (plist-get launch :status)
                               :reason (plist-get launch :reason))))
                   (error
-                   (let ((reason (format "准备环境失败：%s"
+                   (let ((reason (format "Failed to prepare the environment: %s"
                                          (error-message-string err2))))
                      (agenda-workspace-runner--fail-runtime
                       (plist-get info :id) (plist-get info :token) reason)
@@ -498,7 +497,7 @@ create it inside DIR named <repo>-<suffix>."
                  (safe-id (agenda-workspace-runner--unique-id-at-point)))
              (goto-char marker)
              (org-back-to-heading t)
-             (agenda-workspace-runner--mark-deciding-at-point reason agent)
+             (agenda-workspace-runner--mark-deciding-at-point reason)
              (list :id safe-id :title title
                    :status 'deciding :reason reason))))))))
 
@@ -524,8 +523,8 @@ newly started shell buffer."
                    state (org-get-todo-state)
                    tags (org-get-tags nil t))))
           (unless (equal state "TODO")
-            (user-error "任务 %s 当前状态是 %s，只有 TODO 可以启动 agent-shell"
-                        title (or state "无")))
+            (user-error "Task %s is %s; only TODO tasks can start agent-shell"
+                        title (or state "unmanaged")))
           (let* ((tag (cond ((member "BUG" tags) "BUG")
                             ((member "TASK" tags) "TASK")
                             (t "TASK")))
@@ -545,11 +544,12 @@ newly started shell buffer."
                  (when (and (buffer-live-p shell)
                             (not (get-buffer-window shell)))
                    (ignore-errors (display-buffer shell)))
-                 (message "已为任务 %s 启动 agent-shell 并发送条目内容" title)))
+                 (message "Started agent-shell for task %s and sent the entry content"
+                          title)))
               ('deciding
-               (message "任务 %s 进入 DECIDING：%s" title
-                        (or (plist-get outcome :reason) "需要处理")))
-              (_ (message "任务 %s 派发完成" title)))
+               (message "Task %s entered DECIDING: %s" title
+                        (or (plist-get outcome :reason) "needs attention")))
+              (_ (message "Task %s dispatch finished" title)))
             outcome))
       (set-marker marker nil))))
 
@@ -592,13 +592,13 @@ newly started shell buffer."
   (cond
    ((derived-mode-p 'org-agenda-mode)
     (or (org-agenda-get-any-marker)
-        (user-error "当前 agenda 行没有 Org 任务")))
+        (user-error "The current agenda line has no Org task")))
    ((derived-mode-p 'org-mode)
     (save-excursion
       (condition-case nil
           (progn (org-back-to-heading t) (point-marker))
-        (error (user-error "当前 buffer 不在 Org 标题上")))))
-   (t (user-error "请在 Org 或 org-agenda buffer 中使用"))))
+        (error (user-error "Current buffer is not on an Org heading")))))
+   (t (user-error "Use this command from an Org or org-agenda buffer"))))
 
 (defun agenda-workspace-runner--task-ref-at-point ()
   "Return task properties for the Org entry at point or agenda line."
@@ -623,24 +623,24 @@ newly started shell buffer."
   (let* ((task (agenda-workspace-runner--task-ref-at-point))
          (id (plist-get task :id)))
     (unless (and (stringp id) (not (string-empty-p id)))
-      (user-error "当前任务缺少 :ID:"))
+      (user-error "Current task is missing :ID:"))
     (unless (equal (plist-get task :state) "DECIDING")
-      (user-error "当前任务状态是 %s，不是 DECIDING"
-                  (or (plist-get task :state) "无")))
-    (let ((text (read-string "回答: ")))
+      (user-error "Current task is %s, not DECIDING"
+                  (or (plist-get task :state) "unmanaged")))
+    (let ((text (read-string "Answer: ")))
       (when (string-empty-p (string-trim text))
-        (user-error "回答不能为空"))
+        (user-error "Answer cannot be empty"))
       (let ((result
              (agenda-workspace-execute
               (list :operation 'answer :id id :text text
                     :authorization 'explicit))))
         (if (eq (plist-get result :status) 'ok)
             (progn
-              (message "已回答任务 %s，状态已回到 TODO" id)
+              (message "Answered task %s; status returned to TODO" id)
               result)
           (user-error "%s"
                       (or (plist-get (plist-get result :error) :message)
-                          "回答失败")))))))
+                          "Answer failed")))))))
 
 (defun agenda-workspace-runner-open-session ()
   "Jump to the agent-shell session buffer for the task at point."
@@ -649,9 +649,9 @@ newly started shell buffer."
   (let* ((task (agenda-workspace-runner--task-ref-at-point))
          (session (plist-get task :session)))
     (unless (and (stringp session) (not (string-empty-p session)))
-      (user-error "任务没有已保存的 agent session"))
+      (user-error "Task has no saved agent session"))
     (unless (require 'agent-shell nil t)
-      (user-error "agent-shell 不可用"))
+      (user-error "agent-shell is unavailable"))
     (let ((buffer
            (seq-find
             (lambda (candidate)
