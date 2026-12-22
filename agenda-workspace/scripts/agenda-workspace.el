@@ -156,15 +156,10 @@
 (defun agenda-workspace--files ()
   "Return configured Org agenda files as expanded file names.
 
-Uses `org-agenda-files' as the single task source; no second file list is
-maintained."
-  (let ((files (cond
-                ((not (boundp 'org-agenda-files)) nil)
-                ((null org-agenda-files) nil)
-                ((stringp org-agenda-files) (list org-agenda-files))
-                ((listp org-agenda-files) org-agenda-files)
-                (t (user-error "org-agenda-files must be a string or list")))))
-    (delete-dups (mapcar #'expand-file-name files))))
+Resolve `org-agenda-files' through Org's own helper so string, list, and
+directory entries keep Org's semantics; no second file list is maintained."
+  (require 'org-agenda)
+  (delete-dups (mapcar #'expand-file-name (org-agenda-files))))
 
 (defun agenda-workspace-preflight ()
   "Return a plist describing the configured agenda workspace files."
@@ -367,33 +362,43 @@ Do nothing when the task already left WORKING or token no longer matches."
     (error nil)))
 
 (defun agenda-workspace--entry-body ()
-  "Return current entry body without planning lines or PROPERTIES/LOGBOOK drawers."
+  "Return current entry body using the Org parser.
+
+Exclude planning lines, the property drawer, the LOGBOOK drawer, and child
+subtrees; the caller gets Org's parsed entry content rather than a manual
+text parse."
   (save-excursion
     (org-back-to-heading t)
-    (let* ((beg (save-excursion (forward-line 1) (point)))
-           (end (save-excursion (outline-next-heading) (point)))
-           (text (buffer-substring-no-properties beg end)))
-      (with-temp-buffer
-        (insert text)
-        (goto-char (point-min))
-        (while (re-search-forward "^SCHEDULED:.*\n?" nil t)
-          (replace-match ""))
-        (goto-char (point-min))
-        (while (re-search-forward "^DEADLINE:.*\n?" nil t)
-          (replace-match ""))
-        (goto-char (point-min))
-        (while (re-search-forward "^CLOSED:.*\n?" nil t)
-          (replace-match ""))
-        (goto-char (point-min))
-        (while (re-search-forward
-                "^[ \t]*:\\(?:PROPERTIES\\|LOGBOOK\\):[ \t]*$" nil t)
-          (let ((start (match-beginning 0)))
-            (if (re-search-forward "^[ \t]*:END:[ \t]*\n?" nil t)
-                (progn
-                  (delete-region start (match-end 0))
-                  (goto-char start))
-              (goto-char (point-max)))))
-        (string-trim (buffer-string))))))
+    (let* ((heading (org-element-at-point))
+           (beg (org-element-property :contents-begin heading))
+           (end (save-excursion (outline-next-heading) (point))))
+      (when (and beg end (< beg end))
+        (let ((ranges
+               (org-element-map (org-element-parse-buffer)
+                   '(planning property-drawer drawer)
+                 (lambda (element)
+                   (let ((begin (org-element-property :begin element))
+                         (finish (org-element-property :end element)))
+                     (when
+                         (and begin finish
+                              (<= beg begin)
+                              (<= finish end)
+                              (or (not (eq (org-element-type element) 'drawer))
+                                  (equal (org-element-property
+                                          :drawer-name element)
+                                         "LOGBOOK")))
+                       (cons begin finish)))))))
+          (let ((position beg)
+                (chunks nil))
+            (dolist (range (sort ranges (lambda (left right)
+                                         (< (car left) (car right)))))
+              (when (< position (car range))
+                (push (buffer-substring-no-properties position (car range))
+                      chunks))
+              (setq position (max position (cdr range))))
+            (when (< position end)
+              (push (buffer-substring-no-properties position end) chunks))
+            (string-trim (apply #'concat (nreverse chunks)))))))))
 
 (defun agenda-workspace--ai-note-p (note)
   "Return non-nil when NOTE text starts with an AI agent marker."

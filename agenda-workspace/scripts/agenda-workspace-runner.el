@@ -51,7 +51,8 @@
 (declare-function agent-shell-session-id "agent-shell" t)
 (declare-function agent-shell-buffers "agent-shell" t)
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell" t)
-(declare-function agent-shell--resolved-agent-configs "agent-shell" ())
+(declare-function agent-shell--resolve-config-designator "agent-shell"
+                  (designator))
 (declare-function skill-runtime-signal "skill-runtime"
                   (condition message &rest properties))
 
@@ -89,9 +90,7 @@
                        (intern (downcase (string-trim name))))))
     (unless (require 'agent-shell nil t)
       (error "agent-shell 不可用"))
-    (or (seq-find (lambda (config)
-                    (eq (map-elt config :identifier) designator))
-                  (agent-shell--resolved-agent-configs))
+    (or (agent-shell--resolve-config-designator designator)
         (error "agent 未配置或不可用：%s" name))))
 
 (defun agenda-workspace-runner--new-shell (config cwd)
@@ -684,7 +683,7 @@ newly started shell buffer."
                          (t (list global-mode-string))))
                 (list agenda-workspace-runner--mode-line-form)))
   (with-eval-after-load 'org-agenda
-    (define-key org-agenda-mode-map (kbd "C-c C-x s")
+    (define-key org-agenda-mode-map (kbd "W")
                 #'agenda-workspace-runner-start-at-point)
     (define-key org-agenda-mode-map (kbd "C-c C-j")
                 #'agenda-workspace-runner-open-session)

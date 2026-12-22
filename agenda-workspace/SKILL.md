@@ -10,7 +10,7 @@ description: >-
 # Agenda Workspace
 
 The user creates and maintains Org agenda tasks. The primary trigger is the
-org-agenda shortcut `C-c C-x s` on a TODO entry: Emacs reads the entry at point
+org-agenda shortcut `W` on a TODO entry: Emacs reads the entry at point
 through Org APIs, starts a new agent-shell session, and sends the entry content
 as the initial prompt. Chat agents must not read Org files or invoke external
 commands to parse or dispatch tasks.
@@ -29,10 +29,10 @@ Report the server unavailable only if an unsandboxed call fails.
 
 ## Boundaries
 
-- Triggering is done by the user from `org-agenda` with `C-c C-x s`; do not
+- Triggering is done by the user from `org-agenda` with `W`; do not
   create, split, schedule, or rewrite tasks, and do not dispatch by scanning
   Org files from chat.
-- `C-c C-x s` only accepts `TODO` entries; it claims the task into `WORKING`,
+- `W` only accepts `TODO` entries; it claims the task into `WORKING`,
   prepares worktrees, starts or resumes its agent-shell session, and sends the
   entry's title, properties, body and LOGBOOK context. Invalid tasks enter
   `DECIDING` with a reason and flagging note.

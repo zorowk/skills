@@ -2,7 +2,7 @@
 
 * 入口与配置
 用户自己维护 =org-agenda-files= 中的 Org 任务。触发方式是在 =org-agenda= 中把光标
-放在 TODO 条目上按 =C-c C-x s=：Emacs 通过当前 agenda 行的 =org-hd-marker= 读取
+放在 TODO 条目上按 =W=：Emacs 通过当前 agenda 行的 =org-hd-marker= 读取
 条目内容，认领任务、准备 worktree 并启动或恢复 agent-shell，然后把条目内容随初始
 prompt 发送给 agent-shell。无需聊天 agent 读取文件、解析文档或调用外部命令来触发。
 
@@ -18,7 +18,7 @@ prompt 发送给 agent-shell。无需聊天 agent 读取文件、解析文档或
   只有 =TODO= 会被快捷键派发；=DECIDING= 由用户回答后回到 =TODO= 并带 resume 标记。
 
 * Agenda 快捷键
-- =C-c C-x s=：对当前 TODO 条目启动 agent-shell 并发送条目内容；非 TODO 状态拒绝执行。
+- =W=：对当前 TODO 条目启动 agent-shell 并发送条目内容；非 TODO 状态拒绝执行。
 - =C-c C-j=：跳转到条目对应的 agent-shell buffer；不存在时按 =:AGENT_SESSION:= 恢复。
 - =C-c C-r=：回答当前 =DECIDING= 条目，写人工 note、设置 resume 标记、清 flag、回 =TODO=。
 

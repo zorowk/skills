@@ -9,7 +9,7 @@ Denote、Org agenda 任务调度、Org 导出和 Magit 等能力封装成可验�
 | --- | --- | --- |
 | [`denote-scribe`](denote-scribe/SKILL.md) | 将确认的技术讨论保存为 Denote 笔记，支持按明确要求关联 Org 任务。 | “输出 Denote 报告” |
 | [`emacs-code-navigator`](emacs-code-navigator/SKILL.md) | 将运行中的 Emacs 作为能力注册表和代码上下文来源：区分 live buffer 与磁盘内容并报告来源和分歧，同时支持 Help、项目搜索、Imenu、xref、Eldoc/Eglot 和 Flymake。 | “Emacs 里有什么函数能完成这个任务？”“查看这个符号的文档和源码” |
-| [`agenda-workspace`](agenda-workspace/SKILL.md) | 在 org-agenda 中按 `C-c C-x s` 对当前 TODO 条目启动 agent-shell 并发送条目内容，回写 LOGBOOK、决策与状态。 | “看看这些任务现在到哪一步了” |
+| [`agenda-workspace`](agenda-workspace/SKILL.md) | 在 org-agenda 中按 `W` 对当前 TODO 条目启动 agent-shell 并发送条目内容，回写 LOGBOOK、决策与状态。 | “看看这些任务现在到哪一步了” |
 | [`org-blog-exporter`](org-blog-exporter/SKILL.md) | 将 `~/Dropbox/notes` 中符合条件的 Org 笔记导出为静态 HTML；支持单篇、批量和全量导出。明确要求发布时，还可更新索引、复制并重写本地资源、提交并推送博客仓库。 | “预览这篇 Org 笔记”“发布博客” |
 | [`git-commit`](git-commit/SKILL.md) | 为任意仓库生成便于 AI 和人理解的提交信息；读取含未跟踪文件的实际 diff，按风险选择详细度，并可暂存和提交明确的文件集合。 | “生成 commit message”“提交这些修改” |
 
@@ -85,7 +85,7 @@ project、scope、Eglot/Eldoc、少量 xref 定义和已有 Flymake 诊断。它
 合并提交，也不会因为修改过文件而自动触发审阅或提交。限定路径的 context 只返回这些路径
 的状态和内容；无关变更只报告数量，不暴露文件名。
 
-用户自己维护 Org agenda 任务；在 `org-agenda` 中按 `C-c C-x s` 可对当前 TODO 条目
+用户自己维护 Org agenda 任务；在 `org-agenda` 中按 `W` 可对当前 TODO 条目
 启动 agent-shell 并发送条目内容（由 Emacs 通过 agenda marker 与 Org API 直接取得内容，
 不要求 agent 读取文件、调用外部命令或解析文档）。任务在独立 agent-shell 会话中执行并
 回写 LOGBOOK、flagging note 与 `REVIEW`/`DECIDING` 状态；`C-c C-j` 跳转会话，
