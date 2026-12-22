@@ -21,12 +21,11 @@ Raise this level when a facade needs a newer validation or execution contract.")
 
 (defconst skill-git--body-label-regexp
   (concat "\\(?:\\`\\|\n\\)"
-          "\\(?:Context\\|Changes\\|Reason\\|Validation\\|Boundary"
-          "\\|背景\\|变更\\|原因\\|验证\\|边界\\):")
+          "\\(?:Context\\|Changes\\|Reason\\|Validation\\|Boundary\\):")
   "Section labels rejected from natural commit bodies.")
 
 (defconst skill-git--message-placeholders
-  '("修复的模块" "摘要" "详细描述")
+  '("module to fix" "summary" "detailed description")
   "Placeholder text rejected from generated commit messages.")
 
 (declare-function magit-call-git "magit-process" (&rest args))

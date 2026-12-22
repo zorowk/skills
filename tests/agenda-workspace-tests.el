@@ -88,7 +88,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
              (((symbol-function 'agenda-workspace--resolve-agent-config)
                (lambda (identifier)
                  (if (equal identifier "missing")
-                     (error "agent 未配置或不可用：missing")
+                     (error "Agent is not configured or unavailable: missing")
                    (list (cons :identifier 'omp)))))
               ((symbol-function 'agenda-workspace-runner--new-shell)
                (lambda (_config cwd)

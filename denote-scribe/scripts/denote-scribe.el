@@ -264,7 +264,7 @@ their visible description width.  Return a compact layout verification plist."
 (defun denote-scribe-link-gtd (file tasks &optional notes-dir)
   "Add bidirectional GTD TASK backlinks to Denote FILE.
 
-Insert links under Open Questions or 开放问题, adding that section if absent.
+Insert links under Open Questions, adding that section if absent.
 Existing prose and arbitrary headings are preserved."
   (let* ((note (denote-scribe--note-file file notes-dir))
          (validated (denote-scribe--validated-gtd-tasks tasks)))
@@ -272,15 +272,13 @@ Existing prose and arbitrary headings are preserved."
     (with-current-buffer (find-file-noselect note)
       (org-with-wide-buffer
        (goto-char (point-min))
-       (unless (re-search-forward "^\\* \\(Open Questions\\|开放问题\\)[ \t]*$"
-                                  nil t)
+       (unless (re-search-forward "^\\* Open Questions[ \t]*$" nil t)
          (goto-char (point-max))
          (unless (bolp) (insert "\n"))
          (insert "* Open Questions\n")
          (forward-line -1))
        (beginning-of-line)
-       (let* ((chinese (string= (org-get-heading t t t t) "开放问题"))
-              (heading (if chinese "相关 GTD" "Related GTD"))
+       (let* ((heading "Related GTD")
               (subtree-end (save-excursion (org-end-of-subtree t t) (point)))
               (section
                (save-excursion

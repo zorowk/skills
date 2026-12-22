@@ -18,7 +18,7 @@
      ":LOGBOOK:\n"
      "- State \"TODO\" from \"WORKING\"     [2026-12-22 Tue 10:00] \\\\\n"
      "- Note taken on [2026-12-22 Tue 10:12] \\\\\n"
-     "  [AI:omp] [分析] root cause in qt6-wayland\n"
+     "  [AI:omp] [analysis] root cause in qt6-wayland\n"
      "  https://github.com/example/repo/pull/34\n"
      "- CLOCK: [2026-12-22 Tue 10:15]--[2026-12-22 Tue 10:20] =>  0:05\n"
      ":END:\n")
@@ -28,13 +28,13 @@
       (should (= (length notes) 1))
       (should (equal (plist-get first :timestamp)
                      "[2026-12-22 Tue 10:12]"))
-      (should (string-match-p "\\[AI:omp\\] \\[分析\\]" (plist-get first :text)))
+      (should (string-match-p "\\[AI:omp\\] \\[analysis\\]" (plist-get first :text)))
       (should (string-match-p "pull/34" (plist-get first :text)))
-      (let ((long (concat "[AI:omp] [结果] " (make-string 2000 ?x))))
+      (let ((long (concat "[AI:omp] [result] " (make-string 2000 ?x))))
         (goto-char (point-min))
-        (skill-org-add-note long "[AI:omp] [结果] ")
+        (skill-org-add-note long "[AI:omp] [result] ")
         (let ((added (car (last (skill-org-log-notes)))))
-          (should (string-prefix-p "[AI:omp] [结果] " (plist-get added :text)))
+          (should (string-prefix-p "[AI:omp] [result] " (plist-get added :text)))
           (should (> (length (plist-get added :text)) 2000))
           (should (string-match-p ":LOGBOOK:" (buffer-string))))))))
 

@@ -24,7 +24,7 @@
 
 (ert-deftest git-context-preserves-untracked-special-filenames-and-content ()
   (skill-tests-with-git-repository
-    (let ((names '("中文.el" "tab\tname.el" "line\nname.el" "quote\"name.el")))
+    (let ((names '("café.el" "tab\tname.el" "line\nname.el" "quote\"name.el")))
       (dolist (name names)
         (with-temp-file name (insert "(message \"untracked-content\")\n")))
       (let ((result (ai-git-commit-context root t)))
@@ -178,7 +178,7 @@
 
 (ert-deftest git-staged-deletion-remains-committable-with-explicit-paths ()
   (skill-tests-with-git-repository
-    (let ((name "中文 file.el"))
+    (let ((name "café file.el"))
       (with-temp-file name (insert "tracked\n"))
       (skill-tests-git "add" "--" name)
       (skill-tests-git "commit" "-qm" "initial")

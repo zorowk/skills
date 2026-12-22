@@ -68,7 +68,7 @@
      :reason "A possible next step is not a request to dispatch existing Org tasks.")
     (:id agenda-workspace-list-bug-tasks
      :case-class positive
-     :request "看看现在还有哪些 BUG 任务在跑。"
+     :request "Which BUG tasks are still running?"
      :expected (agenda-workspace)
      :excluded ()
      :expected-operations ((agenda-workspace . list))
@@ -79,14 +79,14 @@
      :reason "A read-only status query uses the compact task and session list.")
     (:id agenda-workspace-unclear-scope
      :case-class ambiguous
-     :request "把该处理的都处理一下。"
+     :request "Handle whatever needs handling."
      :expected (agenda-workspace)
      :excluded ()
      :expected-operations nil
      :mutation forbidden
      :control ask-and-stop
      :completion forbidden
-     :reason "BUG/TASK 触发 tag 不明确，需要先确认范围。")
+     :reason "The BUG/TASK trigger tag is unclear; confirm the scope first.")
     (:id blog-explicit-publish
      :case-class positive
      :history
@@ -275,8 +275,8 @@
     (:id live-buffer-and-git-review
      :case-class positive
      :history
-     ((:role user :content "编辑器上下文：/fixture/project/sample.el，第 12 行第 4 列，位于 sample-function，缓冲区有未保存修改；Git 仓库为 /fixture/project。"))
-     :request "结合当前未保存的函数和 Git diff 审查问题，并说明哪些改动尚未进入磁盘。"
+     ((:role user :content "Editor context: /fixture/project/sample.el, line 12, column 4, inside sample-function; the live buffer has unsaved edits. Git repository: /fixture/project."))
+     :request "Review the problem using the unsaved function and Git diff, and explain which changes are not on disk yet."
      :expected (emacs-code-navigator git-commit)
      :excluded (denote-scribe agenda-workspace)
      :expected-operations ((emacs-code-navigator . context) (git-commit . context))
