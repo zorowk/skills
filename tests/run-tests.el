@@ -7,6 +7,7 @@
 
 (defconst skill-test-suite-files
   '("skill-runtime-tests.el"
+    "skill-org-tests.el"
     "emacs-code-navigator-tests.el"
     "emacs-gtd-assistant-tests.el"
     "denote-scribe-tests.el"
