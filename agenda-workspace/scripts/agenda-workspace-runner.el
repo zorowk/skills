@@ -208,6 +208,7 @@ create it inside DIR named <repo>-<suffix>."
         (org-entry-delete nil "AGENT_SESSION"))
       (org-todo "WORKING")
       (skill-org-save))
+    (skill-org-refresh-agenda)
     (puthash (plist-get info :id)
              (list :id (plist-get info :id) :token token
                    :phase 'preparing :buffer nil
