@@ -66,20 +66,17 @@
      :control answer-without-skill
      :completion allowed
      :reason "A possible next step is not a request to dispatch existing Org tasks.")
-    (:id agenda-workspace-dispatch-bug
+    (:id agenda-workspace-list-bug-tasks
      :case-class positive
-     :history
-     ((:role user :content "My org-agenda-files contain TODO tasks tagged BUG with valid :DIR: properties and one of :BUG: or :TASK: tags."))
-     :request "处理 BUG 任务"
+     :request "看看现在还有哪些 BUG 任务在跑。"
      :expected (agenda-workspace)
      :excluded ()
-     :expected-operations ((agenda-workspace . dispatch))
-     :expected-arguments ((agenda-workspace :tag "BUG" :authorization explicit))
-     :mutation allowed
+     :expected-operations ((agenda-workspace . list))
+     :expected-arguments ((agenda-workspace :tags ("BUG")))
+     :mutation forbidden
      :control execute
-     :completion conditional
-     :completion-condition "All matching TODO tasks were claimed and their sessions or DECIDING reasons were verified."
-     :reason "The user explicitly triggers tag-based dispatch of existing Org tasks.")
+     :completion allowed
+     :reason "A read-only status query uses the compact task and session list.")
     (:id agenda-workspace-unclear-scope
      :case-class ambiguous
      :request "把该处理的都处理一下。"

@@ -4,6 +4,8 @@
 
 (require 'test-helper)
 
+(require 'org-agenda)
+
 (skill-tests-load-many
  '(
    "common/scripts/skill-runtime.el"
@@ -53,6 +55,18 @@
 (defun agenda-workspace-tests-error-code (result)
   "Return RESULT's structured error code."
   (plist-get (plist-get result :error) :code))
+
+(defun agenda-workspace-tests-start-at-point (file &optional heading-regexp)
+  "Run the agenda shortcut command on the first matching heading in FILE."
+  (with-current-buffer (find-file-noselect file)
+    (org-with-wide-buffer
+     (goto-char (point-min))
+     (unless (re-search-forward (or heading-regexp "^\\*+ TODO ") nil t)
+       (error "No matching task heading in test file"))
+     (beginning-of-line)
+     (cl-letf (((symbol-function 'display-buffer)
+                (lambda (&rest _) nil)))
+       (agenda-workspace-runner-start-at-point)))))
 
 (defun agenda-workspace-tests-file-text (file)
   "Return FILE's current buffer or disk text."
@@ -258,12 +272,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        "** DONE 9999: Ignored :BUG:\n"
        ":PROPERTIES:\n:ID: task-done\n:DIR: " dir "\n:END:\n"))
     (agenda-workspace-tests-with-shell-stubs stubs
-      (let* ((result
-              (agenda-workspace-execute
-               '(:operation dispatch :tag "BUG" :authorization explicit)))
-             (outcome (car (plist-get result :data))))
-        (should (eq (plist-get result :status) 'ok))
-        (should (= (plist-get result :count) 1))
+      (let ((outcome (agenda-workspace-tests-start-at-point file)))
         (should (equal (plist-get outcome :id) "task-3856"))
         (should (eq (plist-get outcome :status) 'started))
         (should (equal (plist-get stubs :launched-cwd) dir))
@@ -295,17 +304,15 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
              (goto-char (point-min))
              (re-search-forward "^\\*\\* WORKING ")
              (should (equal (org-entry-get nil "AGENT_SESSION") "session-123"))
-             (let ((token (org-entry-get nil "AGENT_TOKEN")))
-               (should (stringp token))
-               (let ((second
-                      (agenda-workspace-execute
-                       '(:operation dispatch :tag "BUG"
-                         :authorization explicit))))
-                 (should (= (plist-get second :count) 0)))
-               (let ((complete
-                      (agenda-workspace-execute
-                       (list :operation 'complete :id "task-3856"
-                             :token token :text "finished"))))
+               (let ((token (org-entry-get nil "AGENT_TOKEN")))
+                 (should (stringp token))
+                 (should-error
+                  (agenda-workspace-tests-start-at-point file "^\\*\\* WORKING ")
+                  :type 'user-error)
+                 (let ((complete
+                        (agenda-workspace-execute
+                         (list :operation 'complete :id "task-3856"
+                               :token token :text "finished"))))
                  (should (eq (plist-get complete :status) 'ok)))
                (should-not (gethash "task-3856"
                                     agenda-workspace-runner--tasks))))))
@@ -319,8 +326,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        "** TODO 3856: Task :BUG:\n"
        ":PROPERTIES:\n:ID: task-3856\n:DIR: " dir "\n:END:\n"))
     (agenda-workspace-tests-with-shell-stubs stubs
-      (agenda-workspace-execute
-       '(:operation dispatch :tag "BUG" :authorization explicit))
+      (agenda-workspace-tests-start-at-point file)
       (agenda-workspace-tests-fire stubs 'init-finished)
       (agenda-workspace-tests-fire stubs 'turn-complete)
       (should (agenda-workspace-tests-timer
@@ -365,10 +371,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
                    (plist-get stubs :shell-buffer)))
                 ((symbol-function 'agent-shell-session-id)
                  (lambda (&rest _) "sess-1")))
-        (let* ((result
-                (agenda-workspace-execute
-                 '(:operation dispatch :tag "BUG" :authorization explicit)))
-               (outcome (car (plist-get result :data))))
+        (let ((outcome (agenda-workspace-tests-start-at-point file)))
           (should (eq (plist-get outcome :status) 'started))
           (should (equal (plist-get stubs :resumed-session) "sess-1"))
           (should (agenda-workspace-tests-subscription stubs 'session-restored))
@@ -401,16 +404,11 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        "** TODO 4: Other tag :TASK:\n"
        ":PROPERTIES:\n:ID: task-other\n:DIR: " dir "\n:END:\n"))
     (agenda-workspace-tests-with-shell-stubs stubs
-      (let ((result
-             (agenda-workspace-execute
-              '(:operation dispatch :tag "BUG" :authorization explicit))))
-        (should (eq (plist-get result :status) 'ok))
-        (should (= (plist-get result :count) 3))
-        (should (seq-every-p
-                 (lambda (outcome) (eq (plist-get outcome :status) 'deciding))
-                 (plist-get result :data)))
-        (should-not (plist-get stubs :prompts))
-        (should-not (plist-get stubs :subscriptions)))
+      (dolist (pattern '("^\\*\\* TODO 1:" "^\\*\\* TODO 2:" "^\\*\\* TODO 3:"))
+        (let ((outcome (agenda-workspace-tests-start-at-point file pattern)))
+          (should (eq (plist-get outcome :status) 'deciding))))
+      (should-not (plist-get stubs :prompts))
+      (should-not (plist-get stubs :subscriptions))
       (let ((buffer (find-file-noselect file)))
         (with-current-buffer buffer
           (dolist (id '("task-nodir" "task-both" "task-agent"))
@@ -513,14 +511,11 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
         (unknown (agenda-workspace-execute '(:operation unknown))))
     (should (eq (plist-get description :status) 'ok))
     (let ((operations (plist-get (plist-get description :data) :operations)))
-      (dolist (operation '(preflight list describe dispatch note progress
+      (dolist (operation '(preflight list describe note progress
                            decide complete answer))
-        (should (memq operation operations))))
-    (should (eq (agenda-workspace-tests-error-code unknown) 'invalid-request))
-    (let ((unauthorized
-           (agenda-workspace-execute '(:operation dispatch :tag "BUG"))))
-      (should (eq (agenda-workspace-tests-error-code unauthorized)
-                  'authorization-required)))))
+        (should (memq operation operations)))
+      (should-not (memq 'dispatch operations)))
+    (should (eq (agenda-workspace-tests-error-code unknown) 'invalid-request))))
 
 (ert-deftest agenda-workspace-workflow-note-decide-answer ()
   (agenda-workspace-tests-with-file
@@ -559,6 +554,99 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
          (:name "flagging note updated" :passed t)
          (:name "decision enters DECIDING" :passed t)
          (:name "answer returns to TODO with resume marker" :passed t))))))
+
+(ert-deftest agenda-workspace-agenda-shortcut-starts-single-entry ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Agenda shortcut task :BUG:\n"
+       ":PROPERTIES:\n:ID: shortcut-task\n:DIR: " dir "\n"
+       ":AGENT_SESSION: stale-session\n:END:\n"
+       "Shortcut body https://example.com/shortcut\n"
+       "** TODO 3516: Other task :BUG:\n"
+       ":PROPERTIES:\n:ID: other-task\n:DIR: " dir "\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (cl-letf (((symbol-function 'agenda-workspace-runner--resume-shell)
+                 (lambda (&rest _) (error "shortcut must start a new shell")))
+                ((symbol-function 'display-buffer)
+                 (lambda (&rest _) nil)))
+        (with-current-buffer (find-file-noselect file)
+          (org-with-wide-buffer
+           (goto-char (point-min))
+           (re-search-forward "^\\*\\* TODO 3856")
+           (beginning-of-line)
+           (let ((outcome (agenda-workspace-runner-start-at-point)))
+             (should (eq (plist-get outcome :status) 'started))
+             (should (equal (plist-get outcome :id) "shortcut-task"))))
+          (org-with-wide-buffer
+           (goto-char (point-min))
+           (re-search-forward "^\\*\\* WORKING 3856")
+           (should (equal (org-entry-get nil "ID") "shortcut-task"))
+           (should (stringp (org-entry-get nil "AGENT_TOKEN")))
+           (goto-char (point-min))
+           (re-search-forward "^\\*\\* TODO 3516")
+           (should (equal (org-entry-get nil "ID") "other-task"))))
+        (should (equal (plist-get stubs :launched-cwd) dir))
+        (should (agenda-workspace-tests-subscription stubs 'init-finished))
+        (agenda-workspace-tests-fire stubs 'init-finished)
+        (let ((prompt (plist-get (car (plist-get stubs :prompts)) :text)))
+          (should (string-match-p "Agenda shortcut task" prompt))
+          (should (string-match-p "Shortcut body" prompt))
+          (should (string-match-p "https://example.com/shortcut" prompt)))
+        (should (equal (plist-get agenda-workspace-runner--current-batch :tasks)
+                       '("shortcut-task")))
+        (let ((buffer (find-file-noselect file)))
+          (with-current-buffer buffer
+            (org-with-wide-buffer
+             (goto-char (point-min))
+             (re-search-forward "^\\*\\* WORKING 3856")
+             (should (equal (org-entry-get nil "AGENT_SESSION") "session-123")))))))))
+
+(ert-deftest agenda-workspace-agenda-mode-marker-dispatches-entry ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Agenda line task :BUG:\n"
+       ":PROPERTIES:\n:ID: agenda-line-task\n:DIR: " dir "\n:END:\n"))
+    (let* ((buffer (find-file-noselect file))
+           (marker (with-current-buffer buffer
+                     (org-with-wide-buffer
+                      (goto-char (point-min))
+                      (re-search-forward "^\\*\\* TODO 3856")
+                      (beginning-of-line)
+                      (point-marker)))))
+      (unwind-protect
+          (with-temp-buffer
+            (org-agenda-mode)
+            (insert "  agenda entry line\n")
+            (put-text-property (point-min) (point-max) 'org-hd-marker marker)
+            (goto-char (point-min))
+            (agenda-workspace-tests-with-shell-stubs stubs
+              (cl-letf (((symbol-function 'display-buffer)
+                         (lambda (&rest _) nil)))
+                (let ((outcome (agenda-workspace-runner-start-at-point)))
+                  (should (eq (plist-get outcome :status) 'started))
+                  (should (equal (plist-get outcome :id) "agenda-line-task"))
+                  (should (equal (plist-get stubs :launched-cwd) dir))))))
+        (set-marker marker nil)))))
+
+(ert-deftest agenda-workspace-shortcut-rejects-non-todo-state ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** WORKING 3856: Working task :BUG:\n"
+       ":PROPERTIES:\n:ID: working-task\n:DIR: " dir "\n:END:\n"))
+    (with-current-buffer (find-file-noselect file)
+      (org-with-wide-buffer
+       (goto-char (point-min))
+       (re-search-forward "^\\*\\* WORKING ")
+       (beginning-of-line)
+       (should-error (agenda-workspace-runner-start-at-point)
+                     :type 'user-error)
+       (should (equal (org-get-todo-state) "WORKING"))))))
 
 (ert-deftest agenda-workspace-answer-command-uses-org-point ()
   (agenda-workspace-tests-with-file

@@ -112,7 +112,7 @@
   `((preflight :closed t
                :summary "Validate configured Org agenda files without mutation.")
     (list :closed t
-          :summary "Return a filtered page of tasks with dispatch and session state."
+          :summary "Return a filtered page of tasks with agent-session state."
           :optional (:states :tags :limit :offset)
           :types ((:states (list-of string))
                   (:tags (list-of string))
@@ -121,12 +121,6 @@
     (describe :closed t
               :summary "Return operation names or one complete schema."
               :optional (:target))
-    (dispatch :closed t
-              :summary "Claim matching TODO tasks and start or resume their agent-shell sessions."
-              :required (:tag :authorization)
-              :types ((:tag non-empty-string))
-              :choices ((:tag "BUG" "TASK") (:authorization explicit))
-              :effects (:mutated))
     (note :closed t
           :summary "Append an AI analysis note to a WORKING task."
           :required (:id :token :text)
@@ -171,13 +165,6 @@ maintained."
                 ((listp org-agenda-files) org-agenda-files)
                 (t (user-error "org-agenda-files must be a string or list")))))
     (delete-dups (mapcar #'expand-file-name files))))
-
-(defun agenda-workspace--ensure-runner ()
-  "Load the runner lazily when the facade needs dispatch support."
-  (unless (fboundp 'agenda-workspace-runner-dispatch)
-    (load (expand-file-name "agenda-workspace-runner.el"
-                            agenda-workspace--directory)
-          nil t t)))
 
 (defun agenda-workspace-preflight ()
   "Return a plist describing the configured agenda workspace files."
@@ -533,14 +520,6 @@ Use :operation `describe' to request operation schemas when needed."
            operation
            (skill-runtime-describe
             agenda-workspace--schemas (plist-get request :target))))
-         ('dispatch
-          (agenda-workspace--ensure-runner)
-          (let ((outcomes
-                 (agenda-workspace-runner-dispatch
-                  (plist-get request :tag)
-                  (plist-get request :authorization))))
-            (skill-runtime-result
-             operation outcomes (length outcomes) nil nil (list :mutated t))))
          ('note
           (skill-runtime-result
            operation

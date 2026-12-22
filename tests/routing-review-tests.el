@@ -272,7 +272,7 @@
 
 (ert-deftest routing-review-context-dependent-calls-have-background ()
   (dolist (id '(navigator-unsaved-buffer navigator-chinese-unsaved-buffer
-                agenda-workspace-dispatch-bug blog-explicit-publish
+                blog-explicit-publish
                 denote-confirmed-conversation-note git-explicit-commit
                 git-explicit-review git-review-without-mutation-authorization
                 agenda-workspace-stale-token live-buffer-and-git-review))
@@ -331,7 +331,7 @@
   (dolist (id '(navigator-unsaved-buffer
                 navigator-general-xref-explanation
                 agenda-workspace-possible-next-step
-                agenda-workspace-dispatch-bug
+                agenda-workspace-list-bug-tasks
                 git-explicit-review
                 git-no-passive-review
                 denote-no-persistence-request))

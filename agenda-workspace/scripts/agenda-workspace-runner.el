@@ -503,38 +503,56 @@ create it inside DIR named <repo>-<suffix>."
              (list :id safe-id :title title
                    :status 'deciding :reason reason))))))))
 
-(defun agenda-workspace-runner-dispatch (tag _authorization)
-  "Dispatch all TODO tasks tagged TAG and return per-task outcomes."
+(defun agenda-workspace-runner-start-at-point ()
+  "Start an agent-shell session for the TODO task at point.
+
+Intended for the `org-agenda-mode` shortcut: dispatch only the current
+entry, pass its content in the initial prompt, and optionally display the
+newly started shell buffer."
+  (interactive)
   (agenda-workspace-runner--load)
-  (let ((batch-id (org-id-uuid))
-        (markers nil)
-        (outcomes nil)
-        (batch-ids nil))
-    (dolist (file (agenda-workspace--files))
-      (when (file-readable-p file)
-        (with-current-buffer (find-file-noselect file)
-          (org-with-wide-buffer
-           (let (file-markers)
-             (org-map-entries
-              (lambda ()
-                (when (and (equal (org-get-todo-state) "TODO")
-                           (member tag (org-get-tags nil t)))
-                  (push (point-marker) file-markers)))
-              nil 'file)
-             (setq markers (append markers (nreverse file-markers))))))))
+  (let* ((marker (agenda-workspace-runner--marker-at-point))
+         (title nil)
+         (state nil)
+         (tags nil))
     (unwind-protect
-        (dolist (marker markers)
-          (let ((outcome
-                 (agenda-workspace-runner--dispatch-one marker tag batch-id)))
-            (push outcome outcomes)
-            (when-let* ((id (plist-get outcome :id)))
-              (push id batch-ids))))
-      (mapc (lambda (marker) (set-marker marker nil)) markers))
-    (when batch-ids
-      (setq agenda-workspace-runner--current-batch
-            (list :id batch-id :tasks (nreverse batch-ids))))
-    (agenda-workspace-runner--refresh-modeline)
-    (nreverse outcomes)))
+        (progn
+          (with-current-buffer (marker-buffer marker)
+            (org-with-wide-buffer
+             (goto-char marker)
+             (org-back-to-heading t)
+             (setq title (org-get-heading t t t t)
+                   state (org-get-todo-state)
+                   tags (org-get-tags nil t))))
+          (unless (equal state "TODO")
+            (user-error "任务 %s 当前状态是 %s，只有 TODO 可以启动 agent-shell"
+                        title (or state "无")))
+          (let* ((tag (cond ((member "BUG" tags) "BUG")
+                            ((member "TASK" tags) "TASK")
+                            (t "TASK")))
+                 (batch-id (org-id-uuid))
+                 (outcome
+                  (agenda-workspace-runner--dispatch-one
+                   marker tag batch-id))
+                 (id (plist-get outcome :id)))
+            (when id
+              (setq agenda-workspace-runner--current-batch
+                    (list :id batch-id :tasks (list id))))
+            (agenda-workspace-runner--refresh-modeline)
+            (pcase (plist-get outcome :status)
+              ('started
+               (let* ((runtime (gethash id agenda-workspace-runner--tasks))
+                      (shell (plist-get runtime :buffer)))
+                 (when (and (buffer-live-p shell)
+                            (not (get-buffer-window shell)))
+                   (ignore-errors (display-buffer shell)))
+                 (message "已为任务 %s 启动 agent-shell 并发送条目内容" title)))
+              ('deciding
+               (message "任务 %s 进入 DECIDING：%s" title
+                        (or (plist-get outcome :reason) "需要处理")))
+              (_ (message "任务 %s 派发完成" title)))
+            outcome))
+      (set-marker marker nil))))
 
 (defun agenda-workspace-runner--task-settled (id token)
   "Drop runtime state for ID after decide or complete under TOKEN."
@@ -666,6 +684,8 @@ create it inside DIR named <repo>-<suffix>."
                          (t (list global-mode-string))))
                 (list agenda-workspace-runner--mode-line-form)))
   (with-eval-after-load 'org-agenda
+    (define-key org-agenda-mode-map (kbd "C-c C-x s")
+                #'agenda-workspace-runner-start-at-point)
     (define-key org-agenda-mode-map (kbd "C-c C-j")
                 #'agenda-workspace-runner-open-session)
     (define-key org-agenda-mode-map (kbd "C-c C-r")
