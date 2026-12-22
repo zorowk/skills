@@ -1,83 +1,47 @@
-#+title: Agenda Workspace 工作流
+#+title: Agenda Workspace
 
-* 入口与配置
-用户自己维护 =org-agenda-files= 中的 Org 任务。触发方式是在 =org-agenda= 中把光标
-放在 TODO 条目上按 =W=：Emacs 通过当前 agenda 行的 =org-hd-marker= 读取
-条目内容，认领任务、准备 worktree 并启动或恢复 agent-shell，然后把条目内容随初始
-prompt 发送给 agent-shell。无需聊天 agent 读取文件、解析文档或调用外部命令来触发。
+* 入口
+用户自己维护 =org-agenda-files= 中的任务；在 =org-agenda= 中把光标放在 TODO 条目上按
+=W= 启动或恢复对应 agent-shell 会话。聊天 agent 只通过 Elisp facade 查询状态或 schema，
+不读取 Org 文件派发任务，也不调用外部命令。
 
-- 任务来源固定为 =org-agenda-files=；共享 Org 与 Git 帮助通过 =common/scripts/= 加载。
-- runner 通过 =init-llm.el= 中已有的可选技能延迟加载机制，在首次进入 Org、加载
-  Agenda 或 Agent Shell 时加载；启动时不提前加载 Org、Agent Shell 或 facade。
-- 任务位于 agenda 文件中，标题示例：
-  =** TODO [#A] 3856: 解决多屏缩放问题 :BUG:=。
-- 属性：=:ID:=（缺失时自动生成）、=:DIR:=（本地目录，必需）、=:AGENT:=
-  （可选，默认 =omp=）、=:AGENT_SESSION:=、=:AGENT_TOKEN:=
-  与 Org 内置 flagging note 的 =THEFLAGGINGNOTE=/=FLAGGED=。
-- 状态机：=TODO= → =WORKING= → =DECIDING= / =REVIEW= → =DONE= 或 =CANCELLED=。
-  只有 =TODO= 会被快捷键派发；=DECIDING= 由用户回答后回到 =TODO=。
-- 会话恢复由 agent-shell 自身完成：agenda-workspace 只保存 =:AGENT_SESSION:= 关联；
-  下次按 =W= 时调用 agent-shell 的 resume 机制恢复会话，不自行实现恢复标记。
+runner 通过 =init-llm.el= 的可选技能延迟加载机制，在首次进入 Org、加载 Agenda 或
+Agent Shell 时加载；启动时不提前加载 Org、Agent Shell 或 facade。
 
-* Agenda 快捷键
-- =W=：对当前 TODO 条目启动 agent-shell 并发送条目内容；非 TODO 状态拒绝执行。
-- =C-c C-j=：跳转到条目对应的 agent-shell buffer；不存在时按 =:AGENT_SESSION:= 恢复。
-- =C-c C-r=：回答当前 =DECIDING= 条目，把回答追加到 flagging note 并回 =TODO=；
-  不写 LOGBOOK，也不清 flag（flag 在恢复会话提交后消费清除）；token 保留给恢复会话复用。
+* 任务条目
+- 标题示例：=** TODO [#A] 3856: 解决多屏缩放问题 :BUG:=。
+- 标签：恰好一个 =:BUG:= 或 =:TASK:=。
+- 属性：=:ID:=（缺失时生成）、=:DIR:=（本地目录，必需）、=:AGENT:=（可选，默认
+  可用时为 =omp=）、=:AGENT_SESSION:=、=:AGENT_TOKEN:=、=THEFLAGGINGNOTE:=。
+- 状态：=TODO= → =WORKING= → =DECIDING= / =REVIEW= → =DONE= 或 =CANCELLED=。
+
+* 快捷键（=org-agenda-mode=）
+| 键 | 行为 |
+|----+------|
+| =W= | 对当前 TODO 条目启动或恢复 agent-shell |
+| =C-c C-j= | 打开任务对应的 agent-shell buffer |
+| =C-c C-r= | 回答 DECIDING 任务，追加到 flagging note 并回到 TODO |
 
 * Facade 操作
 | 操作 | 调用方 | 行为 |
 |------+--------+------|
 | =preflight= | 任何人 | 检查 agenda 文件可读写 |
-| =list= | 聊天 agent | 返回任务状态、属性与 session 信息的 compact 分页 |
+| =list= | 聊天 agent | 分页返回任务与 session 状态 |
 | =describe= | 聊天 agent | 返回操作 schema |
-| =note= | 任务内 agent | 写入带 =[AI:<agent>] [analysis]= 的 LOGBOOK 分析结论 |
-| =progress= | 任务内 agent | 更新 =THEFLAGGINGNOTE= 临时进度并设置 =FLAGGED= |
-| =decide= | 任务内 agent | 把待用户回答的问题写入 flagging note，状态转 =DECIDING= |
-| =complete= | 任务内 agent | 写入带 =[AI:<agent>] [result]= 的 LOGBOOK 结果，状态转 =REVIEW=，清除 flagging note |
-| =answer= | 用户 agenda 命令 | 把用户回答追加到 flagging note，保留 token，状态回 =TODO= |
+| =note= | 任务内 agent | 追加 =[AI:<agent>] [analysis]= LOGBOOK 结论 |
+| =progress= | 任务内 agent | 更新 flagging note 临时进度 |
+| =decide= | 任务内 agent | 写问题到 flagging note 并转 DECIDING |
+| =complete= | 任务内 agent | 追加 =[AI:<agent>] [result]= 结论并转 REVIEW |
+| =answer= | 用户 | 把回答追加到 flagging note 并回到 TODO |
 
-=note=、=progress=、=decide=、=complete= 必须同时提供任务 ID 与 =WORKING= 任务当前
-的 =AGENT_TOKEN=；状态不符或 token 过期返回结构化 =conflict=，不修改 Org。
-=answer= 需要 =:authorization explicit=。
-
-* 派发与同步规则
-- 快捷键直接根据 agenda marker 处理单个条目，不做 tag 扫描。先校验唯一 ID、恰好
-  一个 BUG/TASK tag、本地 =DIR= 存在、agent 配置可用，再原子认领为 =WORKING= 并写入
-  新 token，之后才执行 fetch/worktree/启动会话；没有 =AGENT_SESSION= 才新建会话，
-  有 =AGENT_SESSION= 则交给 agent-shell 恢复原会话。
-- 新建会话的 prompt 全部使用英文，由 Elisp 从当前条目直接生成，包含标题、属性、
-  正文、LOGBOOK（用户写的分析与保留的结论）、待处理 flagging note、仓库到 worktree
-  的映射、执行边界以及带 ID/token 的调用模板；不需要 agent 自己读取 Org 文档或
-  解析文件，也能在另一台机器上仅靠 LOGBOOK 继续任务。
-- 恢复会话时由 agent-shell 恢复历史会话，agenda-workspace 不重发正文/LOGBOOK/规则；
-  只在 flagging note 非空时发送最小的用户消息，为空则不向会话发送任何内容。恢复沿用
-  原 =AGENT_TOKEN=，避免历史 prompt 中的 token 失效。
-- 新会话在 =init-finished= 后写入 =AGENT_SESSION= 并提交 prompt；恢复会话在
-  =session-restored= 后提交可选的 flagging note 并清除 flagging note/FLAGGED。
-  若 agent-shell 恢复失败（如本机没有该 session），会清除旧 =AGENT_SESSION=、轮换
-  token 并以完整 prompt 新建会话；初始化超时或事件失败进入 =DECIDING=。
-- 正常完成路径由同步的 =emacsclient= 调用把状态改为 =REVIEW=/=DECIDING=；
-  =turn-complete= 只在任务仍为 =WORKING= 时启动宽限计时，到期仍未调用 =decide= 或
-  =complete= 才进入 =DECIDING=。所有事件回调校验任务 ID、token 和当前状态。
-
-* 分支、仓库与 worktree
-- 标题开头数字 + BUG/TASK → 分支 =bug/<n>=、=task/<n>=，目录后缀 =bug-<n>=、
-  =task-<n>=；无编号时用 Org ID 生成 =task/<id>= 与 =task-<id>=。
-- =DIR= 自身是仓库时 worktree 建在其父目录；=DIR= 是仓库容器时 worktree 建在
-  =DIR= 内 =<repo>-<suffix>=。纯文档任务不创建 worktree，agent 只读使用 =DIR=。
-- 首次派发执行 =git fetch origin=，从 =origin/HEAD= 读取默认分支，不猜测 main/master；
-  =origin/HEAD= 缺失或路径冲突进入 =DECIDING=。恢复派发复用已有 worktree，不 fetch、
-  不重置本地修改；多仓库任一失败时保留已创建的 worktree 并进入 =DECIDING=。
-
-* LOGBOOK 与 flagging note
-- LOGBOOK 只保留会话的关键结论：=note=（分析结论）前缀 =[AI:<agent>] [analysis]=，
-  =complete=（最终结果）前缀 =[AI:<agent>] [result]=；不截断，保留多行和链接。
-  日志按时间顺序读取，排除 State/CLOCK 行。
-- 临时沟通内容放 flagging note（Org 内置 =THEFLAGGINGNOTE= 与 =FLAGGED= 标签）：
-  =progress= 进度、=decide= 的待回答问题和 =answer= 的用户回答都用它，换行编码为
-  =\n= 单行文本；会话恢复提交 prompt 后清除，继续使用内置 =?= 与 =C-c a ?= 查看。
-
-* Agenda 与 modeline
-- modeline 批次段形如 =⚙ 1/3=，从当前批次任务在 Org 中的实时状态派生；批次全部进入
-  =DONE= 或 =CANCELLED= 后隐藏，新派发替换旧批次。
+* Elisp 执行的固定约束
+- schema 校验、授权校验、唯一 ID 与状态/token 校验都在 facade 中完成；不合法请求返回
+  结构化 =conflict=，不修改 Org。
+- 派发先认领为 WORKING，再准备 worktree 并启动会话；有 AGENT_SESSION 时交给
+  agent-shell 恢复，恢复失败回退新会话；初始化超时或错误进入 DECIDING。
+- 新建会话的 prompt 由 Elisp 生成（任务内容、LOGBOOK 结论、flagging note、worktree、
+  规则与调用模板）；恢复会话只发送非空的 flagging note。
+- =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete= 时进入 DECIDING；
+  所有异步回调校验任务 ID、token 与当前状态。
+- LOGBOOK 只写分析结论与结果；临时沟通在 =THEFLAGGINGNOTE=/=FLAGGED= 中，恢复提交后
+  清除。工作树、分支与 LOGBOOK 格式由共享的 =skill-git= / =skill-org= 实现。

@@ -60,40 +60,6 @@ Raise this level when a facade needs a newer validation or execution contract.")
               drawer))
           nil t)))))
 
-(defun skill-org-drawer-text (name)
-  "Return current entry drawer NAME's text, or nil when the drawer is absent."
-  (when-let* ((drawer (skill-org-entry-drawer name)))
-    (let ((begin (org-element-property :contents-begin drawer))
-          (end (org-element-property :contents-end drawer)))
-      (when (and begin end)
-        (string-trim-right (buffer-substring-no-properties begin end))))))
-
-(defun skill-org-insert-drawer (name content)
-  "Insert Org drawer NAME containing CONTENT at point."
-  (when (and content (not (string-empty-p content)))
-    (insert (format ":%s:\n%s\n:END:\n"
-                    name (skill-org-drawer-content content)))))
-
-(defun skill-org-replace-drawer-content (name content)
-  "Replace current entry drawer NAME with safe CONTENT using Org boundaries."
-  (let ((drawer (skill-org-entry-drawer name)))
-    (if drawer
-        (let ((begin (or (org-element-property :contents-begin drawer)
-                         (save-excursion
-                           (goto-char (org-element-property :begin drawer))
-                           (forward-line 1)
-                           (point)))))
-          (delete-region begin (or (org-element-property :contents-end drawer) begin))
-          (goto-char begin)
-          (when (and content (not (string-empty-p content)))
-            (insert (skill-org-drawer-content content) "\n")))
-      (org-back-to-heading t)
-      (org-end-of-meta-data t)
-      (insert (format ":%s:\n%s:END:\n" name
-                      (if (and content (not (string-empty-p content)))
-                          (concat (skill-org-drawer-content content) "\n")
-                        ""))))))
-
 (defun skill-org-item-at-point (&optional create-id)
   "Return an alist snapshot for the Org heading at point.
 
@@ -164,29 +130,6 @@ The caller owns the marker and must release it.  Signal a structured
        :target-type 'org-id :target id))
     (car matches)))
 
-(defun skill-org-find-id (id files)
-  "Move to the unique heading with ID in FILES without creating an ID."
-  (let ((marker (skill-org-id-marker id files)))
-    (unwind-protect
-        (progn
-          (set-buffer (marker-buffer marker))
-          (widen)
-          (goto-char marker)
-          (org-back-to-heading t))
-      (set-marker marker nil))))
-
-(defun skill-org-validate-tags (tags)
-  "Return validated Org TAGS."
-  (unless (or (null tags)
-              (and (proper-list-p tags)
-                   (seq-every-p
-                    (lambda (tag)
-                      (and (stringp tag)
-                           (string-match-p "\\`[^[:space:]:]+\\'" tag)))
-                    tags)))
-    (user-error "TAGS must contain valid Org tag strings"))
-  tags)
-
 (defun skill-org-validate-log-note (text)
   "Return validated non-empty multiline log-note TEXT.
 
@@ -199,22 +142,46 @@ multiline content are never truncated."
       (user-error "NOTE must not be empty"))
     trimmed))
 
-(defun skill-org-normalize-timestamp (text &optional inactive)
-  "Return TEXT parsed as an Org timestamp string.
+(defun skill-org--note-heading (&optional time)
+  "Return the configured LOGBOOK note heading formatted at TIME."
+  (let ((template (or (cdr (assq 'note org-log-note-headings)) "%t"))
+        (time (or time (current-time))))
+    (org-replace-escapes
+     template
+     (list (cons "%u" (user-login-name))
+           (cons "%U" (or user-full-name ""))
+           (cons "%t" (format-time-string
+                       (org-time-stamp-format 'long 'inactive) time))
+           (cons "%T" (format-time-string
+                       (org-time-stamp-format 'long nil) time))
+           (cons "%d" (format-time-string
+                       (org-time-stamp-format nil 'inactive) time))
+           (cons "%D" (format-time-string
+                       (org-time-stamp-format nil nil) time))))))
 
-When INACTIVE is non-nil, return an inactive timestamp like
-\"[2026-07-03 Fri 15:00]\".  Otherwise return an active timestamp like
-\"<2026-07-03 Fri 15:00>\"."
-  (unless (and (stringp text) (not (string-empty-p text)))
-    (user-error "TEXT must be a non-empty string"))
-  (let* ((time (org-read-date nil t text))
-         (open (if inactive "[" "<"))
-         (close (if inactive "]" ">")))
-    (concat open (format-time-string "%Y-%m-%d %a %H:%M" time) close)))
+(defun skill-org--note-heading-regexp ()
+  "Return a regexp matching the configured LOGBOOK note heading."
+  (let ((template (or (cdr (assq 'note org-log-note-headings)) "%t")))
+    (concat "\\`"
+            (replace-regexp-in-string
+             " +" " +"
+             (org-replace-escapes
+              (regexp-quote template)
+              (list (cons "%t" org-ts-regexp-inactive)
+                    (cons "%T" org-ts-regexp)
+                    (cons "%d" org-ts-regexp-inactive)
+                    (cons "%D" org-ts-regexp)
+                    (cons "%u" ".*?")
+                    (cons "%U" ".*?"))))
+            "[ \t]*\\(?:"
+            (regexp-quote "\\\\")
+            "\\)?\\'")))
 
-(defun skill-org--note-timestamp ()
-  "Return the header timestamp used for a new LOGBOOK note."
-  (format-time-string "[%Y-%m-%d %a %H:%M]"))
+(defun skill-org--note-timestamp-from-heading (heading)
+  "Return the timestamp string embedded in HEADING, or nil."
+  (when (or (string-match org-ts-regexp-inactive heading)
+            (string-match org-ts-regexp heading))
+    (match-string 0 heading)))
 
 (defun skill-org-add-note (text &optional prefix)
   "Append a timestamped LOGBOOK note to the current entry.
@@ -223,65 +190,62 @@ TEXT is validated with `skill-org-validate-log-note'.  PREFIX, when
 non-nil, is inserted at the start of the first note line.  Return the
 displayed timestamp string used for the note header."
   (setq text (skill-org-validate-log-note text))
-  (let ((timestamp (skill-org--note-timestamp))
-        (org-log-into-drawer t))
+  (let* ((time (current-time))
+         (heading (skill-org--note-heading time))
+         (org-log-into-drawer t))
     (goto-char (org-log-beginning t))
-    (insert "- Note taken on " timestamp " \\\\\n  "
+    (insert "- " heading " \\\\\n  "
             (or prefix "")
             (replace-regexp-in-string
              "\n" "\n  " (skill-org-drawer-content text))
             "\n")
-    timestamp))
+    (or (skill-org--note-timestamp-from-heading heading) heading)))
 
 (defun skill-org-log-notes ()
   "Return notes from the current entry's LOGBOOK drawer in chronological order.
 
 Each item is a plist with :timestamp (header timestamp string) and :text
-(unindented note body).  State and clock log lines are excluded."
+(unindented note body).  Uses `org-element' items and `org-log-note-headings'
+for the heading format; state and clock log lines are excluded."
   (when-let* ((drawer (skill-org-entry-drawer "LOGBOOK"))
-              (begin (or (org-element-property :contents-begin drawer)
-                         (org-element-property :begin drawer)))
-              (end (or (org-element-property :contents-end drawer) begin)))
-    (let* ((content (buffer-substring-no-properties begin end))
-           (lines (split-string content "\n"))
-           (notes nil)
-           (current nil))
-      (dolist (line lines)
-        (cond
-         ((string-match "^- Note taken on \\(\\[[^]]+\\]\\)" line)
-          (when current
-            (push (nreverse current) notes))
-          (setq current
-                (list (list :timestamp (match-string 1 line) :text nil))))
-         ((and current (string-match-p "^- " line))
-          (push (nreverse current) notes)
-          (setq current nil))
-         (current
-          (push (if (string-prefix-p "  " line) (substring line 2) line)
-                current))))
-      (when current
-        (push (nreverse current) notes))
-      (sort
-       (mapcar
-        (lambda (chunks)
-          (let ((head (car chunks)))
-            (list :timestamp (plist-get head :timestamp)
-                  :text (string-trim
-                         (string-join
-                          (mapcar (lambda (chunk) (or chunk ""))
-                                  (cdr chunks))
-                          "\n")))))
-        (nreverse notes))
-       (lambda (left right)
-         (time-less-p
-          (org-time-string-to-time (plist-get left :timestamp))
-          (org-time-string-to-time (plist-get right :timestamp))))))))
-
-(defun skill-org-note-at-or-after-p (note marker-timestamp)
-  "Return non-nil when NOTE's timestamp is at or after MARKER-TIMESTAMP."
-  (let ((note-time (org-time-string-to-time (plist-get note :timestamp)))
-        (marker-time (org-time-string-to-time marker-timestamp)))
-    (not (time-less-p note-time marker-time))))
+              (heading-regexp (skill-org--note-heading-regexp)))
+    (let (notes)
+      (org-element-map drawer 'item
+        (lambda (item)
+          (let ((begin (org-element-property :begin item))
+                (contents-begin (org-element-property :contents-begin item))
+                (contents-end (org-element-property :contents-end item)))
+            (when (and begin contents-begin contents-end)
+              (let* ((indent (save-excursion
+                               (goto-char contents-begin)
+                               (current-column)))
+                     (raw (buffer-substring-no-properties
+                           contents-begin contents-end))
+                     (lines (split-string raw "\n"))
+                     (header (car lines))
+                     (body (cdr lines))
+                     (timestamp (and (string-match-p heading-regexp header)
+                                     (skill-org--note-timestamp-from-heading
+                                      header))))
+                (when timestamp
+                  (push
+                   (list :timestamp timestamp
+                         :text
+                         (string-trim
+                          (mapconcat
+                           (lambda (line)
+                             (if (and (> indent 0)
+                                      (string-prefix-p
+                                       (make-string indent ?\s) line))
+                                 (substring line indent)
+                               line))
+                           body "\n")))
+                   notes)))))))
+      (sort (nreverse notes)
+            (lambda (left right)
+              (time-less-p
+               (org-time-string-to-time (plist-get left :timestamp))
+               (org-time-string-to-time (plist-get right :timestamp))))))))
 
 (defun skill-org-flagging-note ()
   "Return the current entry's THEFLAGGINGNOTE value, or nil."

@@ -57,6 +57,12 @@
       (should (skill-git-worktree-valid-p source path "bug/3856"))
       (should (skill-git-branch-exists-p source "bug/3856"))
       (should-not (skill-git-worktree-valid-p source path "bug/9999"))
+      (should (seq-some
+               (lambda (entry)
+                 (equal (plist-get entry :path)
+                        (file-name-as-directory (file-truename path))))
+               (skill-git-worktree-list source)))
+      (should (= 2 (length (skill-git-worktree-list source))))
       (let ((reused (skill-git-worktree-ensure
                      source path "bug/3856" "origin/main")))
         (should (plist-get reused :reused))

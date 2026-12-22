@@ -33,6 +33,7 @@ Raise this level when a facade needs a newer validation or execution contract.")
 (declare-function magit-git-lines "magit-git" (&rest args))
 (declare-function magit-git-string "magit-git" (&rest args))
 (declare-function magit-git-success "magit-git" (&rest args))
+(declare-function magit-list-worktrees "magit-git" ())
 (declare-function magit-toplevel "magit-git" (&optional directory))
 (declare-function magit-get "magit-git" (&rest keys))
 (declare-function magit-get-upstream-remote "magit-git" (&optional branch allow-unnamed))
@@ -370,34 +371,16 @@ default branch when it is missing."
 Each entry is a plist with :path, :head, :branch, :bare, :detached,
 :locked, and :prunable fields.  Paths use directory form."
   (let ((default-directory (skill-git-root root)))
-    (let (entries current)
-      (dolist (line (append (magit-git-lines "worktree" "list" "--porcelain")
-                            '("")))
-        (cond
-         ((string-empty-p line)
-          (when current
-            (push current entries)
-            (setq current nil)))
-         ((string-prefix-p "worktree " line)
-          (setq current
-                (list :path (skill-git--canonical-path
-                             (substring line (length "worktree "))))))
-         ((string-prefix-p "HEAD " line)
-          (setq current (append current
-                                (list :head (substring line (length "HEAD "))))))
-         ((string-prefix-p "branch " line)
-          (let ((ref (substring line (length "branch "))))
-            (setq current
-                  (append current
-                          (list :branch
-                                (if (string-prefix-p "refs/heads/" ref)
-                                    (substring ref (length "refs/heads/"))
-                                  ref))))))
-         ((member line '("bare" "detached" "locked" "prunable"))
-          (setq current
-                (append current
-                        (list (intern (concat ":" line)) t))))))
-      (nreverse entries))))
+    (mapcar
+     (lambda (entry)
+       (list :path (skill-git--canonical-path (nth 0 entry))
+             :head (nth 1 entry)
+             :branch (nth 2 entry)
+             :bare (nth 3 entry)
+             :detached (nth 4 entry)
+             :locked (nth 5 entry)
+             :prunable (nth 6 entry)))
+     (magit-list-worktrees))))
 
 (defun skill-git-worktree-entry (root path)
   "Return the registered worktree entry for PATH in repository ROOT, or nil."

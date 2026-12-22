@@ -42,8 +42,6 @@
                   (request function))
 (declare-function skill-runtime-page "../../common/scripts/skill-runtime"
                   (items offset limit total))
-(declare-function skill-runtime-require-authorization
-                  "../../common/scripts/skill-runtime" (request action))
 (declare-function skill-runtime-result "../../common/scripts/skill-runtime"
                   (operation data &optional count status page effects error
                              verification))
@@ -51,29 +49,13 @@
                   (condition message &rest properties))
 (declare-function skill-runtime-validate-request
                   "../../common/scripts/skill-runtime" (schemas request))
-(declare-function skill-runtime-reject-request
-                  "../../common/scripts/skill-runtime" (message &rest properties))
 
 (defvar org-agenda-files)
-(declare-function skill-org-normalize-files "../../common/scripts/skill-org" (files))
-(declare-function skill-org-single-line "../../common/scripts/skill-org" (value label))
 (declare-function skill-org-save "../../common/scripts/skill-org" ())
-(declare-function skill-org-drawer-content "../../common/scripts/skill-org" (text))
-(declare-function skill-org-entry-drawer "../../common/scripts/skill-org" (name))
-(declare-function skill-org-drawer-text "../../common/scripts/skill-org" (name))
-(declare-function skill-org-insert-drawer "../../common/scripts/skill-org" (name content))
-(declare-function skill-org-replace-drawer-content "../../common/scripts/skill-org"
-                  (name content))
 (declare-function skill-org-item-at-point "../../common/scripts/skill-org"
                   (&optional create-id))
 (declare-function skill-org-compact-item "../../common/scripts/skill-org" (item))
-(declare-function skill-org-id-markers "../../common/scripts/skill-org" (id files))
 (declare-function skill-org-id-marker "../../common/scripts/skill-org" (id files))
-(declare-function skill-org-find-id "../../common/scripts/skill-org" (id files))
-(declare-function skill-org-validate-tags "../../common/scripts/skill-org" (tags))
-(declare-function skill-org-validate-log-note "../../common/scripts/skill-org" (text))
-(declare-function skill-org-normalize-timestamp "../../common/scripts/skill-org"
-                  (text &optional inactive))
 (declare-function skill-org-add-note "../../common/scripts/skill-org"
                   (text &optional prefix))
 (declare-function skill-org-log-notes "../../common/scripts/skill-org" ())
@@ -86,7 +68,8 @@
   "Org agenda task dispatch through isolated agent-shell sessions."
   :group 'org)
 
-(defcustom agenda-workspace-default-agent "omp"
+(defcustom agenda-workspace-default-agent
+  (if (executable-find "omp") "omp" "antigravity")
   "Default agent identifier when a task has no AGENT property."
   :type 'string
   :group 'agenda-workspace)
@@ -244,6 +227,18 @@ saving.  Return FN's value."
             result))
       (set-marker marker nil))))
 
+(defun agenda-workspace--set-flagging-reason (reason)
+  "Set the flagging note to REASON while preserving any existing note."
+  (let* ((previous (skill-org-flagging-note))
+         (previous (and (stringp previous)
+                        (not (string-empty-p (string-trim previous)))
+                        (replace-regexp-in-string
+                         "\\\\n" "\n" (string-trim previous)))))
+    (skill-org-set-flagging-note
+     (if previous
+         (concat previous "\n\n" reason)
+       reason))))
+
 (defun agenda-workspace--working-context (id token)
   "Require current task ID to be WORKING with TOKEN and return its agent."
   (let ((state (org-get-todo-state))
@@ -339,7 +334,6 @@ resumes it by AGENT_SESSION."
                         (concat previous "\n\n" entry)
                       entry)))
          (skill-org-set-flagging-note note)
-         (org-entry-delete nil "AGENT_RESUME")
          (org-todo "TODO")
          (agenda-workspace--snapshot))))))
 
@@ -358,7 +352,7 @@ Do nothing when the task already left WORKING or token no longer matches."
                        (stringp actual)
                        (equal actual token))
               (org-todo "DECIDING")
-              (skill-org-set-flagging-note reason)
+              (agenda-workspace--set-flagging-reason reason)
               (agenda-workspace--snapshot)))))
         t)
     (error nil)))
@@ -514,17 +508,20 @@ fresh token), or nil when there is nothing to send."
               (agenda-workspace--prompt-commands id token)))
          "\n\n")))))
 
-(defun agenda-workspace--task-state (id)
-  "Return Org TODO state for task ID, or nil when unavailable."
-  (condition-case nil
-      (let ((marker (skill-org-id-marker id (agenda-workspace--files))))
-        (unwind-protect
-            (with-current-buffer (marker-buffer marker)
-              (save-excursion
-                (goto-char marker)
-                (org-get-todo-state)))
-          (set-marker marker nil)))
-    (error nil)))
+(defun agenda-workspace--prompt-for-task (id token context &optional resuming new-token)
+  "Return the prompt for task ID under TOKEN without mutating Org.
+
+Verify the task is still WORKING with TOKEN before building the prompt."
+  (let ((marker (skill-org-id-marker id (agenda-workspace--files))))
+    (unwind-protect
+        (with-current-buffer (marker-buffer marker)
+          (save-excursion
+            (org-with-wide-buffer
+             (goto-char marker)
+             (org-back-to-heading t)
+             (agenda-workspace--working-context id token)
+             (agenda-workspace--prompt id token context resuming new-token))))
+      (set-marker marker nil))))
 
 ;;;###autoload
 (defun agenda-workspace-execute (request)
@@ -535,10 +532,7 @@ Use :operation `describe' to request operation schemas when needed."
    request
    (lambda ()
      (skill-runtime-validate-request agenda-workspace--schemas request)
-     (let* ((operation (plist-get request :operation))
-            (schema (alist-get operation agenda-workspace--schemas)))
-       (when (assq :authorization (plist-get schema :choices))
-         (skill-runtime-require-authorization request operation))
+     (let* ((operation (plist-get request :operation)))
        (pcase operation
          ('preflight
           (let ((data (agenda-workspace-preflight)))

@@ -254,7 +254,6 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
           (org-with-wide-buffer
            (goto-char (point-min))
            (re-search-forward "^\\*\\* TODO ")
-           (should-not (org-entry-get nil "AGENT_RESUME"))
            (should (equal (org-entry-get nil "AGENT_TOKEN") "old-token"))
            (should (null (skill-org-log-notes)))))
         (kill-buffer buffer))
@@ -400,7 +399,6 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
                (goto-char (point-min))
                (re-search-forward "^\\*\\* WORKING ")
                (should (equal (org-entry-get nil "AGENT_SESSION") "sess-1"))
-               (should-not (org-entry-get nil "AGENT_RESUME"))
                (should-not (org-entry-get nil "THEFLAGGINGNOTE"))
                (should-not (member "FLAGGED" (org-get-tags nil t)))
                (should (equal (org-entry-get nil "AGENT_TOKEN")
@@ -468,7 +466,14 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
                 (should (equal (plist-get stubs :resumed-session)
                                "missing-session")))
               (should (agenda-workspace-tests-subscription stubs 'session-restored))
-              (agenda-workspace-tests-fire stubs 'error)
+              (let ((call-count 0))
+                (cl-letf (((symbol-function 'agent-shell-status)
+                           (lambda (&rest _)
+                             (if (zerop call-count)
+                                 (progn (setq call-count 1) 'failed)
+                               'ready))))
+                  (agenda-workspace-tests-run-timer
+                   stubs #'agenda-workspace-runner--check-session)))
               (should (= (plist-get stubs :new-shell-count) 1))
               (should (agenda-workspace-tests-subscription stubs 'init-finished))
               (agenda-workspace-tests-fire stubs 'init-finished)
@@ -580,7 +585,19 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
                        (lambda (_root _path _branch) nil)))
               (should-error
                (agenda-workspace-runner--prepare-worktrees
-                (plist-put (copy-sequence info) :mode 'resume))))))
+                (plist-put (copy-sequence info) :mode 'resume)))))
+          (cl-letf (((symbol-function 'skill-git-source-repositories)
+                     (lambda (_) (list repo-inside)))
+                    ((symbol-function 'skill-git-worktree-valid-p)
+                     (lambda (_root path branch)
+                       (and (equal branch "bug/3856")
+                            (equal (directory-file-name path)
+                                   (directory-file-name
+                                    (expand-file-name "qt6-wayland-bug-3856"
+                                                      container)))))))
+            (should (equal (agenda-workspace-runner--task-cwd
+                            container "3856: Task" "task-id" '("BUG"))
+                           (expand-file-name "qt6-wayland-bug-3856" container)))))
       (delete-directory root t))))
 
 (ert-deftest agenda-workspace-modeline-is-derived-from-org-states ()
@@ -591,19 +608,47 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        "** WORKING 1: A :BUG:\n:PROPERTIES:\n:ID: t1\n:END:\n"
        "** REVIEW 2: B :BUG:\n:PROPERTIES:\n:ID: t2\n:END:\n"
        "** WORKING 3: C :BUG:\n:PROPERTIES:\n:ID: t3\n:END:\n"))
-    (let ((agenda-workspace-runner--current-batch
-           (list :id "batch" :tasks '("t1" "t2" "t3"))))
-      (should (string-match-p "1/3"
-                              (or (agenda-workspace-runner-mode-line) ""))))
-    (agenda-workspace-tests-write
-     file
-     (concat
-      "* Tasks\n"
-      "** DONE 1: A :BUG:\n:PROPERTIES:\n:ID: t1\n:END:\n"
-      "** CANCELLED 2: B :BUG:\n:PROPERTIES:\n:ID: t2\n:END:\n"))
-    (let ((agenda-workspace-runner--current-batch
-           (list :id "batch" :tasks '("t1" "t2"))))
-      (should-not (agenda-workspace-runner-mode-line)))))
+    (let* ((buffer (find-file-noselect file))
+           (markers
+            (with-current-buffer buffer
+              (org-with-wide-buffer
+               (mapcar
+                (lambda (id)
+                  (goto-char (point-min))
+                  (search-forward (concat ":ID: " id))
+                  (org-back-to-heading t)
+                  (cons id (copy-marker (line-beginning-position))))
+                '("t1" "t2" "t3"))))))
+      (unwind-protect
+          (progn
+            (agenda-workspace-runner--set-batch
+             (list :id "batch" :tasks '("t1" "t2" "t3") :markers markers))
+            (should (string-match-p
+                     "1/3"
+                     (or (agenda-workspace-runner-mode-line) "")))
+            (with-current-buffer buffer
+              (org-with-wide-buffer
+               (goto-char (point-min))
+               (re-search-forward "^\\*\\* WORKING 1:")
+               (beginning-of-line)
+               (org-todo "DONE")
+               (goto-char (point-min))
+               (re-search-forward "^\\*\\* REVIEW 2:")
+               (beginning-of-line)
+               (org-todo "CANCELLED")))
+            (should (string-match-p
+                     "2/3"
+                     (or (agenda-workspace-runner-mode-line) "")))
+            (with-current-buffer buffer
+              (org-with-wide-buffer
+               (goto-char (point-min))
+               (re-search-forward "^\\*\\* WORKING 3:")
+               (beginning-of-line)
+               (org-todo "DONE")))
+            (should-not (agenda-workspace-runner-mode-line)))
+        (agenda-workspace-runner--set-batch nil)
+        (dolist (entry markers)
+          (set-marker (cdr entry) nil))))))
 
 (ert-deftest agenda-workspace-schema-and-describe ()
   (let ((description (agenda-workspace-execute '(:operation describe)))
@@ -766,9 +811,8 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        (goto-char (point-min))
        (re-search-forward "^\\*\\* TODO ")
        (should (equal (org-entry-get nil "ID") "task-answer"))
-       (should (string-match-p "User answer: answer from command"
-                               (or (org-entry-get nil "THEFLAGGINGNOTE") "")))
-       (should-not (org-entry-get nil "AGENT_RESUME"))
+              (should (string-match-p "User answer: answer from command"
+                              (or (org-entry-get nil "THEFLAGGINGNOTE") "")))
        (should-not (string-match-p
                     "Note taken on"
                     (or (org-entry-get nil "LOGBOOK") "")))))))
@@ -783,6 +827,29 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
       (let ((blocked (agenda-workspace-execute '(:operation preflight))))
         (should (eq (plist-get blocked :status) 'blocked))
         (should (plist-get (plist-get blocked :data) :errors))))))
+
+(ert-deftest agenda-workspace-submit-failure-preserves-flag-note ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Submit failure :BUG:FLAGGED:\n"
+       ":PROPERTIES:\n:ID: task-fail\n:DIR: " dir "\n:AGENT: omp\n"
+       ":THEFLAGGINGNOTE: keep this note\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (let ((outcome (agenda-workspace-tests-start-at-point file)))
+        (should (eq (plist-get outcome :status) 'started)))
+      (cl-letf (((symbol-function 'agent-shell--insert-to-shell-buffer)
+                 (lambda (&rest _) (error "insert failed"))))
+        (agenda-workspace-tests-fire stubs 'init-finished))
+      (with-current-buffer (find-file-noselect file)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward "^\\*\\* DECIDING ")
+         (should-not (org-entry-get nil "AGENT_SESSION"))
+         (let ((note (or (org-entry-get nil "THEFLAGGINGNOTE") "")))
+           (should (string-match-p "keep this note" note))
+           (should (string-match-p "insert failed" note))))))))
 
 (provide 'agenda-workspace-tests)
 
