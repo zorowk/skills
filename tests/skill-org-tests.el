@@ -88,6 +88,31 @@
       (when-let* ((buffer (get-file-buffer file))) (kill-buffer buffer))
       (delete-directory root t))))
 
+(ert-deftest skill-org-id-markers-preserve-caller-point-and-narrowing ()
+  (let* ((root (make-temp-file "skill-org-point-" t))
+         (file (expand-file-name "tasks.org" root)))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "* One\n:PROPERTIES:\n:ID: one\n:END:\n"
+                    "* Two\n:PROPERTIES:\n:ID: two\n:END:\n"))
+          (with-current-buffer (find-file-noselect file)
+            (goto-char (point-min))
+            (search-forward "Two")
+            (beginning-of-line)
+            (narrow-to-region (point-min) (point-max))
+            (let ((position (point))
+                  (minimum (point-min))
+                  (maximum (point-max)))
+              (let ((markers (skill-org-id-markers "one" (list file))))
+                (should (= (length markers) 1))
+                (set-marker (car markers) nil))
+              (should (= (point) position))
+              (should (= (point-min) minimum))
+              (should (= (point-max) maximum)))))
+      (when-let* ((buffer (get-file-buffer file))) (kill-buffer buffer))
+      (delete-directory root t))))
+
 (ert-deftest skill-org-note-timestamps-compare-correctly ()
   (should (skill-org-note-at-or-after-p
            '(:timestamp "[2026-12-22 Tue 10:12]" :text "x")

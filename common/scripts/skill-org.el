@@ -140,12 +140,13 @@ The caller owns the returned markers and must release them."
     (dolist (file (skill-org-normalize-files files))
       (when (file-readable-p file)
         (with-current-buffer (find-file-noselect file)
-          (org-with-wide-buffer
-           (org-map-entries
-            (lambda ()
-              (when (equal (org-entry-get nil "ID" nil) id)
-                (push (point-marker) matches)))
-            nil 'file)))))
+          (save-excursion
+            (org-with-wide-buffer
+             (org-map-entries
+              (lambda ()
+                (when (equal (org-entry-get nil "ID" nil) id)
+                  (push (point-marker) matches)))
+              nil 'file))))))
     (nreverse matches)))
 
 (defun skill-org-id-marker (id files)
