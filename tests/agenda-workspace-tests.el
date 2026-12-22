@@ -78,9 +78,9 @@
   "Run BODY with shell stubs recording into VARS plist.
 
 VARS is a symbol bound to a plist with :subscriptions, :prompts,
-:timers, :launched-cwd, :resumed-session, and :shell-buffer."
+:launched-cwd, :resumed-session, and :shell-buffer."
   (declare (indent 1) (debug t))
-  `(let* ((,vars (list :subscriptions nil :prompts nil :timers nil
+  `(let* ((,vars (list :subscriptions nil :prompts nil
                        :launched-cwd nil :resumed-session nil
                        :shell-buffer (generate-new-buffer " *aw-shell*"))))
      (unwind-protect
@@ -108,13 +108,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
               ((symbol-function 'agent-shell--insert-to-shell-buffer)
                (lambda (&rest args)
                  (plist-put ,vars :prompts
-                            (cons args (plist-get ,vars :prompts)))))
-              ((symbol-function 'run-at-time)
-               (lambda (time _repeat fn &rest args)
-                 (let ((timer (list :time time :fn fn :args args)))
-                   (plist-put ,vars :timers
-                              (cons timer (plist-get ,vars :timers)))
-                   timer))))
+                            (cons args (plist-get ,vars :prompts))))))
            ,@body)
        (when (buffer-live-p (plist-get ,vars :shell-buffer))
          (kill-buffer (plist-get ,vars :shell-buffer))))))
@@ -130,17 +124,6 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
          (callback (plist-get args :on-event)))
     (unless callback (error "No subscription for %S" event))
     (funcall callback nil)))
-
-(defun agenda-workspace-tests-timer (stubs fn)
-  "Return captured timer in STUBS whose function is FN."
-  (seq-find (lambda (timer) (eq (plist-get timer :fn) fn))
-            (plist-get stubs :timers)))
-
-(defun agenda-workspace-tests-run-timer (stubs fn)
-  "Run first captured timer in STUBS whose function is FN."
-  (let ((timer (agenda-workspace-tests-timer stubs fn)))
-    (unless timer (error "No timer for %S" fn))
-    (apply (plist-get timer :fn) (plist-get timer :args))))
 
 (ert-deftest agenda-workspace-token-protocol-and-logbook ()
   (agenda-workspace-tests-with-file
@@ -342,10 +325,6 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
       (agenda-workspace-tests-start-at-point file)
       (agenda-workspace-tests-fire stubs 'init-finished)
       (agenda-workspace-tests-fire stubs 'turn-complete)
-      (should (agenda-workspace-tests-timer
-               stubs #'agenda-workspace-runner--on-settle-timeout))
-      (agenda-workspace-tests-run-timer
-       stubs #'agenda-workspace-runner--on-settle-timeout)
       (let ((buffer (find-file-noselect file)))
         (with-current-buffer buffer
           (org-with-wide-buffer
@@ -433,66 +412,38 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
              (should (equal (org-entry-get nil "AGENT_TOKEN") "keep-token"))
              (should (equal (org-entry-get nil "AGENT_SESSION") "sess-1")))))))))
 
-(ert-deftest agenda-workspace-resume-failure-falls-back-to-new-session ()
+(ert-deftest agenda-workspace-resume-error-enters-deciding-without-new-shell ()
   (agenda-workspace-tests-with-file
     (with-temp-file file
       (insert
        "* Tasks\n"
-       "** TODO 3856: Fallback task :BUG:\n"
-       ":PROPERTIES:\n:ID: task-fallback\n:DIR: " dir "\n:AGENT: omp\n"
-       ":AGENT_TOKEN: existing-token\n:AGENT_SESSION: missing-session\n:END:\n"
-       "Task body from logbook\n"
-       ":LOGBOOK:\n"
-       "- Note taken on [2026-12-22 Tue 09:00] \\\\\n"
-       "  my own pre-analysis\n"
-       ":END:\n"))
-    (let ((fresh (generate-new-buffer " *aw-shell-new*")))
-      (unwind-protect
-          (agenda-workspace-tests-with-shell-stubs stubs
-            (cl-letf (((symbol-function 'agenda-workspace-runner--new-shell)
-                       (lambda (_config cwd)
-                         (plist-put stubs :launched-cwd cwd)
-                         (plist-put stubs :new-shell-count
-                                    (1+ (or (plist-get stubs :new-shell-count) 0)))
-                         fresh))
-                      ((symbol-function 'agenda-workspace-runner--resume-shell)
-                       (lambda (_config _cwd session)
-                         (plist-put stubs :resumed-session session)
-                         (plist-get stubs :shell-buffer)))
-                      ((symbol-function 'agent-shell-session-id)
-                       (lambda (&rest _) "new-session")))
-              (let ((outcome (agenda-workspace-tests-start-at-point file)))
-                (should (eq (plist-get outcome :status) 'started))
-                (should (equal (plist-get stubs :resumed-session)
-                               "missing-session")))
-              (should (agenda-workspace-tests-subscription stubs 'session-restored))
-              (let ((call-count 0))
-                (cl-letf (((symbol-function 'agent-shell-status)
-                           (lambda (&rest _)
-                             (if (zerop call-count)
-                                 (progn (setq call-count 1) 'failed)
-                               'ready))))
-                  (agenda-workspace-tests-run-timer
-                   stubs #'agenda-workspace-runner--check-session)))
-              (should (= (plist-get stubs :new-shell-count) 1))
-              (should (agenda-workspace-tests-subscription stubs 'init-finished))
-              (agenda-workspace-tests-fire stubs 'init-finished)
-              (let ((prompt (plist-get (car (plist-get stubs :prompts)) :text)))
-                (should (string-match-p "You are the execution agent" prompt))
-                (should (string-match-p "Task body from logbook" prompt))
-                (should (string-match-p "my own pre-analysis" prompt))
-                (should-not (string-match-p "missing-session" prompt)))
-              (with-current-buffer (find-file-noselect file)
-                (org-with-wide-buffer
-                 (goto-char (point-min))
-                 (re-search-forward "^\\*\\* WORKING ")
-                 (should (equal (org-entry-get nil "AGENT_SESSION")
-                                "new-session"))
-                 (let ((token (org-entry-get nil "AGENT_TOKEN")))
-                   (should (stringp token))
-                   (should-not (equal token "existing-token")))))))
-        (when (buffer-live-p fresh)
-          (kill-buffer fresh))))))
+       "** TODO 3856: Resume task :BUG:\n"
+       ":PROPERTIES:\n:ID: task-resume\n:DIR: " dir "\n:AGENT: omp\n"
+       ":AGENT_TOKEN: existing-token\n:AGENT_SESSION: missing-session\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (cl-letf (((symbol-function 'agenda-workspace-runner--new-shell)
+                 (lambda (&rest _) (error "must not start a new session")))
+                ((symbol-function 'agenda-workspace-runner--resume-shell)
+                 (lambda (_config _cwd session)
+                   (plist-put stubs :resumed-session session)
+                   (plist-get stubs :shell-buffer))))
+        (let ((outcome (agenda-workspace-tests-start-at-point file)))
+          (should (eq (plist-get outcome :status) 'started))
+          (should (equal (plist-get stubs :resumed-session) "missing-session")))
+        (should (agenda-workspace-tests-subscription stubs 'session-restored))
+        (agenda-workspace-tests-fire stubs 'error)
+        (with-current-buffer (find-file-noselect file)
+          (org-with-wide-buffer
+           (goto-char (point-min))
+           (re-search-forward "^\\*\\* DECIDING ")
+           (should (member "FLAGGED" (org-get-tags nil t)))
+           (should (string-match-p "agent-shell reported an error"
+                                   (or (org-entry-get nil "THEFLAGGINGNOTE") "")))
+           (should (equal (org-entry-get nil "AGENT_SESSION")
+                          "missing-session"))
+           (should (equal (org-entry-get nil "AGENT_TOKEN")
+                          "existing-token"))))
+        (should-not (gethash "task-resume" agenda-workspace-runner--tasks))))))
 
 (ert-deftest agenda-workspace-dispatch-validation-failures-become-deciding ()
   (agenda-workspace-tests-with-file

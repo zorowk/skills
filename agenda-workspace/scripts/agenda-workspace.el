@@ -79,16 +79,6 @@
   :type 'positive-integer
   :group 'agenda-workspace)
 
-(defcustom agenda-workspace-timeout 120
-  "Seconds to wait for an agent-shell session to initialize or restore."
-  :type 'positive-integer
-  :group 'agenda-workspace)
-
-(defcustom agenda-workspace-turn-grace 3
-  "Seconds to wait after turn-complete before declaring a missing report."
-  :type 'number
-  :group 'agenda-workspace)
-
 (defconst agenda-workspace--schemas
   `((preflight :closed t
                :summary "Validate configured Org agenda files without mutation.")
@@ -227,13 +217,16 @@ saving.  Return FN's value."
             result))
       (set-marker marker nil))))
 
+(defun agenda-workspace--flagging-note-text ()
+  "Return the current flagging note with encoded newlines decoded, or nil."
+  (let ((note (skill-org-flagging-note)))
+    (and (stringp note)
+         (not (string-empty-p (string-trim note)))
+         (replace-regexp-in-string "\\\\n" "\n" (string-trim note)))))
+
 (defun agenda-workspace--set-flagging-reason (reason)
   "Set the flagging note to REASON while preserving any existing note."
-  (let* ((previous (skill-org-flagging-note))
-         (previous (and (stringp previous)
-                        (not (string-empty-p (string-trim previous)))
-                        (replace-regexp-in-string
-                         "\\\\n" "\n" (string-trim previous)))))
+  (let ((previous (agenda-workspace--flagging-note-text)))
     (skill-org-set-flagging-note
      (if previous
          (concat previous "\n\n" reason)
@@ -324,11 +317,7 @@ resumes it by AGENT_SESSION."
           (format "Task %s is %s, not DECIDING" id (or state "unmanaged"))
           :target-type 'agenda-task :target id
           :retry 'never :required-action 'refresh-state))
-       (let* ((previous (skill-org-flagging-note))
-              (previous (and (stringp previous)
-                             (not (string-empty-p (string-trim previous)))
-                             (replace-regexp-in-string
-                              "\\\\n" "\n" (string-trim previous))))
+       (let* ((previous (agenda-workspace--flagging-note-text))
               (entry (format "User answer: %s" text))
               (note (if previous
                         (concat previous "\n\n" entry)
@@ -429,11 +418,7 @@ When RESUMING is non-nil, agent-shell restores the session history itself;
 return only the pending flagging note (and, when NEW-TOKEN is non-nil, the
 fresh token), or nil when there is nothing to send."
   (org-back-to-heading t)
-  (let* ((flag-note (skill-org-flagging-note))
-         (flag-note (and (stringp flag-note)
-                         (not (string-empty-p (string-trim flag-note)))
-                         (replace-regexp-in-string
-                          "\\\\n" "\n" (string-trim flag-note)))))
+  (let ((flag-note (agenda-workspace--flagging-note-text)))
     (if resuming
         (let ((parts
                (delq nil

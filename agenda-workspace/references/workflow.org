@@ -38,7 +38,9 @@ Agent Shell 时加载；启动时不提前加载 Org、Agent Shell 或 facade。
 - schema 校验、授权校验、唯一 ID 与状态/token 校验都在 facade 中完成；不合法请求返回
   结构化 =conflict=，不修改 Org。
 - 派发先认领为 WORKING，再准备 worktree 并启动会话；有 AGENT_SESSION 时交给
-  agent-shell 恢复，恢复失败回退新会话；初始化超时或错误进入 DECIDING。
+  agent-shell 恢复。只依赖 agent-shell 事件与状态：=init-finished= /
+  =session-restored= 提交 prompt，=error= / =clean-up= 进入 DECIDING；agent-shell
+  不产生事件的恢复失败不自动回退，任务保留当前状态由用户处理。
 - 新建会话的 prompt 由 Elisp 生成（任务内容、LOGBOOK 结论、flagging note、worktree、
   规则与调用模板）；恢复会话只发送非空的 flagging note。
 - =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete= 时进入 DECIDING；
