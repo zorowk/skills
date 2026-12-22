@@ -1,0 +1,68 @@
+#+title: Agenda Workspace 工作流
+
+* 入口与配置
+通过 =emacsclient --eval= 按需加载 =scripts/agenda-workspace.el=，调用
+=agenda-workspace-execute=。任务端 agent 同样通过 =emacsclient --eval= 调用同一
+facade；没有外部 =taskctl= 命令，所有逻辑都在 Elisp 中。
+
+- 任务来源固定为 =org-agenda-files=，不维护第二份文件列表。
+- runner 由 Emacs 配置加载 =scripts/agenda-workspace-runner.el= 并调用
+  =agenda-workspace-runner-enable=；runner 加载时不强制加载 Org 或 agent-shell。
+- 任务位于 agenda 文件中，标题示例：
+  =** TODO [#A] 3856: 解决多屏缩放问题 :BUG:=。
+- 属性：=:ID:=（缺失时自动生成）、=:DIR:=（本地目录，必需）、=:AGENT:=
+  （可选，默认 =omp=）、=:AGENT_SESSION:=、=:AGENT_TOKEN:=、=:AGENT_RESUME:=
+  与 Org 内置 flagging note 的 =THEFLAGGINGNOTE=/=FLAGGED=。
+- 状态机：=TODO= → =WORKING= → =DECIDING= / =REVIEW= → =DONE= 或 =CANCELLED=。
+  只有 =TODO= 会被派发；=DECIDING= 由用户回答后回到 =TODO= 并带 resume 标记。
+
+* Facade 操作
+| 操作 | 调用方 | 行为 |
+|------+--------+------|
+| =preflight= | 任何人 | 检查 agenda 文件可读写 |
+| =list= | 聊天 agent | 返回任务状态、属性与 session 信息的 compact 分页 |
+| =describe= | 聊天 agent | 返回操作 schema |
+| =dispatch= | 聊天 agent / 命令 | 按 BUG/TASK tag 认领 TODO 任务并启动或恢复会话 |
+| =note= | 任务内 agent | 写入带 =[AI:<agent>] [分析]= 的 LOGBOOK note |
+| =progress= | 任务内 agent | 更新 =THEFLAGGINGNOTE= 并设置 =FLAGGED= |
+| =decide= | 任务内 agent | 写入 =[决策]= note，状态转 =DECIDING= 并设置 flagging note |
+| =complete= | 任务内 agent | 写入 =[结果]= note，状态转 =REVIEW=，清除 flagging note |
+| =answer= | 用户 agenda 命令 | 写入人工回答 note，记录 =AGENT_RESUME=，清除 flag，状态回 =TODO= |
+
+=note=、=progress=、=decide=、=complete= 必须同时提供任务 ID 与 =WORKING= 任务当前
+的 =AGENT_TOKEN=；状态不符或 token 过期返回结构化 =conflict=，不修改 Org。
+=dispatch= 与 =answer= 需要 =:authorization explicit=。
+
+* 派发与同步规则
+- 先做廉价校验（唯一 ID、恰好一个 BUG/TASK tag、本地 =DIR= 存在、agent 配置可用），
+  再原子认领为 =WORKING= 并写入新 token，之后才执行 fetch/worktree/启动会话；并发
+  第二次派发看不到 TODO 任务。
+- 新会话在 =init-finished= 后写入 =AGENT_SESSION= 并提交 prompt；恢复会话在
+  =session-restored= 后提交恢复 prompt 并清除 =AGENT_RESUME=。初始化超时或事件失败
+  进入 =DECIDING=。
+- 正常完成路径由同步的 =emacsclient= 调用把状态改为 =REVIEW=/=DECIDING=；
+  =turn-complete= 只在任务仍为 =WORKING= 时启动宽限计时，到期仍未调用 =decide= 或
+  =complete= 才进入 =DECIDING=。所有事件回调校验任务 ID、token 和当前状态。
+- 任务端 prompt 包含标题、属性、正文、用户分析、之前的 agent 记录、仓库到 worktree
+  的映射、执行边界以及带 ID/token 的 =emacsclient --eval= 调用模板。
+
+* 分支、仓库与 worktree
+- 标题开头数字 + BUG/TASK → 分支 =bug/<n>=、=task/<n>=，目录后缀 =bug-<n>=、
+  =task-<n>=；无编号时用 Org ID 生成 =task/<id>= 与 =task-<id>=。
+- =DIR= 自身是仓库时 worktree 建在其父目录；=DIR= 是仓库容器时 worktree 建在
+  =DIR= 内 =<repo>-<suffix>=。纯文档任务不创建 worktree，agent 只读使用 =DIR=。
+- 首次派发执行 =git fetch origin=，从 =origin/HEAD= 读取默认分支，不猜测 main/master；
+  =origin/HEAD= 缺失或路径冲突进入 =DECIDING=。恢复派发复用已有 worktree，不 fetch、
+  不重置本地修改；多仓库任一失败时保留已创建的 worktree 并进入 =DECIDING=。
+
+* LOGBOOK 与 flagging note
+- AI 写入的 note 由 Elisp 自动加前缀 =[AI:<agent>] [分析|决策|结果]=，不截断，
+  保留多行和链接；人工 note 不加前缀。读取时按时间顺序排序，排除 State/CLOCK。
+- flagging note 使用 Org 内置 =THEFLAGGINGNOTE= 与 =FLAGGED= 标签，换行编码为
+  =\n= 单行文本；继续使用内置 =?= 与 =C-c a ?= 查看。
+
+* Agenda 与 modeline
+- runner 在 =org-agenda-mode-map= 绑定 =C-c C-j=（打开任务对应的 agent-shell 会话）
+  和 =C-c C-r=（回答当前 DECIDING 任务）。
+- modeline 批次段形如 =⚙ 1/3=，从当前批次任务在 Org 中的实时状态派生；批次全部进入
+  =DONE= 或 =CANCELLED= 后隐藏，新派发替换旧批次。

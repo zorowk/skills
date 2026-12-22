@@ -97,9 +97,10 @@ emacs --batch -l tests/run-workflows.el > /tmp/skills-workflows.el
 #+end_src
 
 退出码为零表示三条流程均通过；ERT 日志输出到 stderr，stdout 只包含验证项和成本。
-GTD 流程验证缺少 ID 的查询不写入、无授权修改被拒绝、授权修改成功；Git 流程验证
-限定路径及无关内容隔离；博客流程注入推送失败，验证 token 更新、恢复成功以及不重复
-导出或提交。文件、仓库和 remote 都在临时目录，结束后清理。
+Agenda Workspace 流程验证 note/progress/decide/answer 的 token 与状态转换、
+LOGBOOK 与 flagging note 写入；Git 流程验证限定路径及无关内容隔离；博客流程注入
+推送失败，验证 token 更新、恢复成功以及不重复导出或提交。文件、仓库和 remote 都在
+临时目录，结束后清理。
 
 这些是可复现的真实原生调用，尚未覆盖模型决策。不要据此填写模型版本、模型路由通过率
 或用户介入次数；它们只为实际执行和 facade 成本提供证据。

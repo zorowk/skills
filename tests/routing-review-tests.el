@@ -7,15 +7,15 @@
 (require 'routing-evaluation)
 
 (skill-tests-load-many
- '("emacs-code-navigator/scripts/emacs-code-navigator.el"
-   "emacs-gtd-assistant/scripts/emacs-gtd-assistant.el"
+  '("emacs-code-navigator/scripts/emacs-code-navigator.el"
+   "agenda-workspace/scripts/agenda-workspace.el"
    "denote-scribe/scripts/denote-scribe.el"
    "org-blog-exporter/scripts/org-blog-exporter.el"
    "git-commit/scripts/ai-git-commit.el"))
 
 (defconst skill-routing-review-test-schemas
   '((emacs-code-navigator . emacs-code-navigator--schemas)
-    (emacs-gtd-assistant . emacs-gtd--schemas)
+    (agenda-workspace . agenda-workspace--schemas)
     (denote-scribe . denote-scribe--schemas)
     (org-blog-exporter . org-blog-exporter--schemas)
     (git-commit . ai-git-commit--schemas)))
@@ -272,14 +272,14 @@
 
 (ert-deftest routing-review-context-dependent-calls-have-background ()
   (dolist (id '(navigator-unsaved-buffer navigator-chinese-unsaved-buffer
-                gtd-confirmed-capture blog-explicit-publish
+                agenda-workspace-dispatch-bug blog-explicit-publish
                 denote-confirmed-conversation-note git-explicit-commit
                 git-explicit-review git-review-without-mutation-authorization
-                gtd-ambiguous-task-target live-buffer-and-git-review))
+                agenda-workspace-stale-token live-buffer-and-git-review))
     (should (> (length (plist-get (skill-routing-evaluation-input id) :messages)) 1)))
   (let ((case (seq-find
                (lambda (case)
-                 (eq (plist-get case :id) 'gtd-capture-without-discussion-context))
+                 (eq (plist-get case :id) 'agenda-workspace-unclear-scope))
                skill-routing-review-cases)))
     (should-not (plist-get case :history))
     (should-not (plist-get case :expected-operations))
@@ -330,8 +330,8 @@
 (ert-deftest routing-review-cases-preserve-core-positive-and-negative-examples ()
   (dolist (id '(navigator-unsaved-buffer
                 navigator-general-xref-explanation
-                gtd-possible-next-step
-                gtd-confirmed-capture
+                agenda-workspace-possible-next-step
+                agenda-workspace-dispatch-bug
                 git-explicit-review
                 git-no-passive-review
                 denote-no-persistence-request))

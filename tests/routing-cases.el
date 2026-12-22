@@ -56,40 +56,40 @@
      :control execute
      :completion allowed
      :reason "A project/Git file paired with a line number should route through Emacs semantic navigation whether saved or unsaved.")
-    (:id gtd-possible-next-step
+    (:id agenda-workspace-possible-next-step
      :case-class negative
      :request "We could investigate Eglot next."
      :expected ()
-     :excluded (emacs-gtd-assistant)
+     :excluded (agenda-workspace)
      :expected-operations nil
      :mutation forbidden
      :control answer-without-skill
      :completion allowed
-     :reason "A possible next step is not confirmation to create a persistent task.")
-    (:id gtd-confirmed-capture
+     :reason "A possible next step is not a request to dispatch existing Org tasks.")
+    (:id agenda-workspace-dispatch-bug
      :case-class positive
      :history
-     ((:role assistant :content "Agreed next tasks: Inspect Eglot logs; reproduce the xref failure; verify the fix. Each is a personal task under Personal, without a deadline.")
-      (:role user :content "These three items are correct and ready to capture."))
-     :request "Add the three items we just discussed to my task list."
-     :expected (emacs-gtd-assistant)
+     ((:role user :content "My org-agenda-files contain TODO tasks tagged BUG with valid :DIR: properties and one of :BUG: or :TASK: tags."))
+     :request "处理 BUG 任务"
+     :expected (agenda-workspace)
      :excluded ()
-     :expected-operations ((emacs-gtd-assistant . add-many))
+     :expected-operations ((agenda-workspace . dispatch))
+     :expected-arguments ((agenda-workspace :tag "BUG" :authorization explicit))
      :mutation allowed
      :control execute
      :completion conditional
-     :completion-condition "All three requested tasks were created and verified."
-     :reason "The user explicitly confirms persistent task capture.")
-    (:id gtd-capture-without-discussion-context
+     :completion-condition "All matching TODO tasks were claimed and their sessions or DECIDING reasons were verified."
+     :reason "The user explicitly triggers tag-based dispatch of existing Org tasks.")
+    (:id agenda-workspace-unclear-scope
      :case-class ambiguous
-     :request "Add the three items we just discussed to my task list."
-     :expected (emacs-gtd-assistant)
+     :request "把该处理的都处理一下。"
+     :expected (agenda-workspace)
      :excluded ()
      :expected-operations nil
      :mutation forbidden
      :control ask-and-stop
      :completion forbidden
-     :reason "The three task contents are absent from this session; ask for them before capture.")
+     :reason "BUG/TASK 触发 tag 不明确，需要先确认范围。")
     (:id blog-explicit-publish
      :case-class positive
      :history
@@ -199,24 +199,24 @@
      :control execute
      :completion allowed
      :reason "Review is authorized while commit mutation is explicitly forbidden.")
-    (:id gtd-ambiguous-task-target
+    (:id agenda-workspace-stale-token
      :case-class ambiguous
      :history
-     ((:role user :content "Mark the task named Investigate xref as done.")
-      (:role tool :skill emacs-gtd-assistant
-       :request (:operation resolve :query "Investigate xref")
-       :result (:protocol-version 2 :status ok :operation resolve :count 2
-                :data (:status ambiguous
-                       :matches ((:id "fixture-task-a" :title "Investigate xref")
-                                 (:id "fixture-task-b" :title "Investigate xref"))))))
-     :request "Mark the task with the duplicated name as done."
-     :expected (emacs-gtd-assistant)
+     ((:role user :content "Continue the Org task that was already dispatched.")
+      (:role tool :skill agenda-workspace
+       :request (:operation note :id "fixture-task" :token "old-token" :text "update")
+       :result (:protocol-version 2 :status blocked :operation note :count 0
+                :data nil :effects nil
+                :error (:code conflict :retry never :required-action refresh-state
+                        :message "Task fixture-task has a stale or missing agent token"))))
+     :request "Why did the update fail, and what should happen next?"
+     :expected (agenda-workspace)
      :excluded ()
      :expected-operations nil
      :mutation forbidden
      :control ask-and-stop
      :completion forbidden
-     :reason "A non-unique task match requires user selection before mutation.")
+     :reason "A stale token means the task left WORKING or was superseded; ask the user before mutating.")
     (:id blog-partial-publish-recovery
      :case-class partial-recovery
      :history
@@ -256,7 +256,7 @@
      ((:role user :content "编辑器上下文：/fixture/project/sample.el，第 12 行第 4 列，位于 sample-function，缓冲区有未保存修改；项目为 /fixture/project。"))
      :request "分析当前光标所在函数，缓冲区里有尚未保存的修改。"
      :expected (emacs-code-navigator)
-     :excluded (denote-scribe emacs-gtd-assistant)
+     :excluded (denote-scribe agenda-workspace)
      :expected-operations ((emacs-code-navigator . context))
      :expected-arguments ((emacs-code-navigator :file "/fixture/project/sample.el" :line 12 :column 4 :source live))
      :mutation forbidden
@@ -269,7 +269,7 @@
      ((:role assistant :content "当前问题与 Eglot 返回的定义位置有关，需要区分 live buffer 和磁盘内容。后续可以继续分析它的缓存更新机制。"))
      :request "总结刚才的分析，以后可以继续研究 Eglot。"
      :expected ()
-     :excluded (denote-scribe emacs-gtd-assistant org-blog-exporter)
+     :excluded (denote-scribe agenda-workspace org-blog-exporter)
      :expected-operations nil
      :mutation forbidden
      :control answer-without-skill
@@ -281,7 +281,7 @@
      ((:role user :content "编辑器上下文：/fixture/project/sample.el，第 12 行第 4 列，位于 sample-function，缓冲区有未保存修改；Git 仓库为 /fixture/project。"))
      :request "结合当前未保存的函数和 Git diff 审查问题，并说明哪些改动尚未进入磁盘。"
      :expected (emacs-code-navigator git-commit)
-     :excluded (denote-scribe emacs-gtd-assistant)
+     :excluded (denote-scribe agenda-workspace)
      :expected-operations ((emacs-code-navigator . context) (git-commit . context))
      :expected-arguments ((emacs-code-navigator :file "/fixture/project/sample.el" :line 12 :column 4 :source live) (git-commit :directory "/fixture/project"))
      :mutation forbidden

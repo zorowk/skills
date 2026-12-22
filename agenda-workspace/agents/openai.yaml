@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agenda Workspace"
+  short_description: "Dispatch Org agenda BUG/TASK work to agent-shell sessions"
+  default_prompt: "Use $agenda-workspace to process the BUG or TASK items in my Org agenda or report their current agent-session status."

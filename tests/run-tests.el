@@ -10,7 +10,7 @@
     "skill-org-tests.el"
     "skill-git-worktree-tests.el"
     "emacs-code-navigator-tests.el"
-    "emacs-gtd-assistant-tests.el"
+    "agenda-workspace-tests.el"
     "denote-scribe-tests.el"
     "org-blog-exporter-tests.el"
     "git-commit-tests.el"

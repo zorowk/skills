@@ -1,7 +1,7 @@
 # AI Skills
 
 一组面向 AI 助手的本地 skills。它们把可靠性约束、运行中的 Emacs 状态，以及
-Denote、Org GTD、Org 导出和 Magit 等能力封装成可验证的工作流。
+Denote、Org agenda 任务调度、Org 导出和 Magit 等能力封装成可验证的工作流。
 
 ## Skills
 
@@ -9,7 +9,7 @@ Denote、Org GTD、Org 导出和 Magit 等能力封装成可验证的工作流�
 | --- | --- | --- |
 | [`denote-scribe`](denote-scribe/SKILL.md) | 将确认的技术讨论保存为 Denote 笔记，支持按明确要求关联 Org 任务。 | “输出 Denote 报告” |
 | [`emacs-code-navigator`](emacs-code-navigator/SKILL.md) | 将运行中的 Emacs 作为能力注册表和代码上下文来源：区分 live buffer 与磁盘内容并报告来源和分歧，同时支持 Help、项目搜索、Imenu、xref、Eldoc/Eglot 和 Flymake。 | “Emacs 里有什么函数能完成这个任务？”“查看这个符号的文档和源码” |
-| [`emacs-gtd-assistant`](emacs-gtd-assistant/SKILL.md) | 按需管理 Org 任务、项目文档、实施子任务和接续进度。 | “列出今天的任务”“把这个任务标记为 DONE” |
+| [`agenda-workspace`](agenda-workspace/SKILL.md) | 按 BUG/TASK tag 将 Org agenda 任务派发到独立 agent-shell 会话，回写 LOGBOOK、决策与状态。 | “处理 BUG”“看看这些任务现在到哪一步了” |
 | [`org-blog-exporter`](org-blog-exporter/SKILL.md) | 将 `~/Dropbox/notes` 中符合条件的 Org 笔记导出为静态 HTML；支持单篇、批量和全量导出。明确要求发布时，还可更新索引、复制并重写本地资源、提交并推送博客仓库。 | “预览这篇 Org 笔记”“发布博客” |
 | [`git-commit`](git-commit/SKILL.md) | 为任意仓库生成便于 AI 和人理解的提交信息；读取含未跟踪文件的实际 diff，按风险选择详细度，并可暂存和提交明确的文件集合。 | “生成 commit message”“提交这些修改” |
 
@@ -28,14 +28,14 @@ self-loading 入口通过 `common/scripts/skill-loader.el` 加载同一目录树
 缺失或过旧的共享 API 会在入口加载阶段明确报错；重载保留用户选项、缓冲区和会话恢复 token。
 共享层契约变更时需同步维护 API 标记与调用方最低版本；envelope 和 metrics 版本独立管理。
 
-每个 Emacs 集成 skill 提供一个 compact 主入口：Navigator 限制 Help 长度，GTD 和博客
+每个 Emacs 集成 skill 提供一个 compact 主入口：Navigator 限制 Help 长度，Agenda Workspace 和博客
 限制列表结果，Git Commit 限制 diff 总量，Denote 分页返回笔记列表。AI 调用只使用
 各 skill 的统一主入口，完整上下文仅在 compact 结果不足时按需请求。
 
 ## 当前架构
 
-下图展示主要执行依赖。五个 facade 共用 runtime；Git Commit 和博客还共用 Git
-辅助库。self-loading 的源码加载与版本检查由前述 loader 负责。
+下图展示主要执行依赖。五个 facade 共用 runtime；Agenda Workspace、Git Commit 和博客还共用 Git
+辅助库，Agenda Workspace 使用 Org 辅助库。self-loading 的源码加载与版本检查由前述 loader 负责。
 
 ```mermaid
 flowchart TB
@@ -46,7 +46,7 @@ flowchart TB
 
     subgraph FACADES["五个公开入口"]
         NAV["Navigator<br/>emacs-code-navigator-query"]
-        GTD["GTD<br/>emacs-gtd-execute"]
+        AGENDA["Agenda Workspace<br/>agenda-workspace-execute"]
         SCRIBE["Denote<br/>denote-scribe-run"]
         COMMIT["Git Commit<br/>ai-git-commit-run"]
         BLOG["博客<br/>org-blog-exporter-run"]
@@ -54,23 +54,26 @@ flowchart TB
 
     subgraph COMMON["公共库"]
         RUNTIME["skill-runtime.el<br/>schema、结果、错误、分页、metrics"]
-        GITCORE["skill-git.el<br/>提交消息、仓库操作、推送"]
+        ORGCORE["skill-org.el<br/>Org 条目、LOGBOOK、flagging note"]
+        GITCORE["skill-git.el<br/>提交消息、仓库与 worktree 操作、推送"]
     end
 
     NATIVE["运行中的 Emacs 原生 API<br/>project / xref / Eldoc / Flymake<br/>Org / Denote / exporter / Magit"]
 
-    AGENT --> NAV & GTD & SCRIBE & COMMIT & BLOG
+    AGENT --> NAV & AGENDA & SCRIBE & COMMIT & BLOG
     CODECTX --> NAV
-    NAV & GTD & SCRIBE & COMMIT & BLOG --> RUNTIME
+    NAV & AGENDA & SCRIBE & COMMIT & BLOG --> RUNTIME
+    AGENDA --> ORGCORE & GITCORE
     COMMIT & BLOG --> GITCORE
-    NAV & GTD & SCRIBE & COMMIT & BLOG --> NATIVE
-    GITCORE --> NATIVE
+    NAV & AGENDA & SCRIBE & COMMIT & BLOG --> NATIVE
+    ORGCORE & GITCORE --> NATIVE
 ```
 
-GTD 的全部操作 schema 和分发集中在 `emacs-gtd-assistant.el`；
-`emacs-gtd-project.el` 只提供项目、子任务与条目上下文的实现，不在加载时修改操作表。
+Agenda Workspace 的 schema、状态机、Org 记录与 prompt 生成集中在
+`agenda-workspace.el`；派发、agent-shell 生命周期、worktree 与 agenda/modeline 集成在
+`agenda-workspace-runner.el`；共享 Org 与 Git 能力分别来自 `skill-org.el` 与 `skill-git.el`。
 Git context 的共同字段统一组装；博客的完整与分页模式共用一个结果封装函数。
-Denote 与 GTD 的关联由 Agent 按用户要求分别调用入口完成。
+Denote 与 Org 任务的关联由 Agent 按用户要求分别调用入口完成。
 
 代码上下文 adapter 仍由 `emacs-code-navigator` 负责：读取 live buffer、光标、未保存状态、
 project、scope、Eglot/Eldoc、少量 xref 定义和已有 Flymake 诊断。它直接接入
@@ -82,14 +85,16 @@ project、scope、Eglot/Eldoc、少量 xref 定义和已有 Flymake 诊断。它
 合并提交，也不会因为修改过文件而自动触发审阅或提交。限定路径的 context 只返回这些路径
 的状态和内容；无关变更只报告数量，不暴露文件名。
 
-GTD 技能通过 `emacs-gtd-execute` 按需调用，保留任务管理、项目文档、实施子任务、
-日志与接续点。它不安装 Org/Agenda/Agent Shell 快捷键，不绑定或筛选 AI 会话，
-也不改变 Agent Shell 的存储方式。管理文件需显式配置，Agenda 文件不会自动加入；
-配置与数据约定见[工作流说明](emacs-gtd-assistant/references/workflow.org)。
+Agenda Workspace 通过 `agenda-workspace-execute` 按需调用：用户自己维护 Org agenda
+任务，聊天 agent 只按 BUG/TASK tag 触发 `dispatch`，任务在独立 agent-shell 会话中执行并
+回写 LOGBOOK、flagging note 与 `REVIEW`/`DECIDING` 状态。它不自动创建任务，不自动
+commit/push，也不自动把任务标为 `DONE`。任务端和聊天端都通过 `emacsclient --eval` 调用
+Elisp facade，没有外部 `taskctl` 命令。配置与数据约定见
+[工作流说明](agenda-workspace/references/workflow.org)。
 
 用户在 agent-shell 对话中要求记录当前讨论时，Agent 触发 `denote-scribe`，生成
-按批判性思维要求组织、结构随内容选择的笔记提案，确认后创建 Denote，不主动建议 GTD 任务。
-明确要求新建任务时使用 `emacs-gtd-assistant`；要求关联笔记时添加资源链接及所需回链。
+按批判性思维要求组织、结构随内容选择的笔记提案，确认后创建 Denote，不主动建议创建任务。
+要求关联已有 Org 任务时使用 `link-gtd` 添加回链。
 跨文件操作若部分失败，报告已完成部分并提供修复。该流程不会自动 commit 或 push。
 
 提交信息中的 `validation` 仍是 AI 必须提供的内部证据，用于判断声明是否可靠；`git-commit`
@@ -167,7 +172,7 @@ token 仅在当前 Emacs 会话有效，最多保留最近 16 个，开始恢复
 
 - `denote-scribe`：Denote；
 - `emacs-code-navigator`：Emacs 的 `project`、`xref`、Imenu；Eglot 和 Flymake 为按需能力；
-- `emacs-gtd-assistant`：Org mode 和已有的 GTD 文件及目标 heading；
+- `agenda-workspace`：Org mode、`org-agenda-files` 中的任务、agent-shell；代码任务还需要 Magit/Git 与远端；
 - `org-blog-exporter`：Org HTML exporter；发布流程还需要 Magit、Git 仓库和远端权限；
 - `git-commit`：Magit（用于从任意当前仓库收集提交证据）；
 - agent-shell 自动上下文：agent-shell 支持 `agent-shell-context-sources`；
@@ -185,7 +190,7 @@ skills/
 ├── common/
 ├── denote-scribe/
 ├── emacs-code-navigator/
-├── emacs-gtd-assistant/
+├── agenda-workspace/
 ├── org-blog-exporter/
 └── git-commit/
 ```
@@ -195,7 +200,7 @@ skills/
 ```bash
 zip -r ai-skills.zip \
   common denote-scribe emacs-code-navigator \
-  emacs-gtd-assistant org-blog-exporter git-commit
+  agenda-workspace org-blog-exporter git-commit
 ```
 
 启用或重新加载 skills 后，直接用自然语言提出表格中的请求即可。涉及删除、归档、
@@ -205,7 +210,7 @@ zip -r ai-skills.zip \
 
 ```bash
 emacs -Q --batch -l tests/run-tests.el
-emacs -Q --batch -l tests/run-tests.el emacs-gtd-assistant-tests.el
+emacs -Q --batch -l tests/run-tests.el agenda-workspace-tests.el
 ```
 
 不带 suite 参数时运行全部测试；传入一个或多个 suite 文件名时，只加载对应领域实现，
@@ -220,8 +225,8 @@ emacs -Q --batch -l tests/run-tests.el emacs-gtd-assistant-tests.el
 输入、记录模板及隔离要求见[评测说明](tests/routing-evaluation.org)。
 
 `emacs --batch -l tests/run-workflows.el` 单独运行三条隔离的原生流程，输出经过验证的
-检查项与真实 facade 成本：GTD 查询到授权修改、限定路径的 Git context、博客推送失败
-后的恢复。它们使用临时文件与本地 Git remote，不代表固定模型版本的路由评测结果。
+检查项与真实 facade 成本：agenda-workspace 的 note/progress/decide/answer 协议、限定路径的
+Git context、博客推送失败后的恢复。它们使用临时文件与本地 Git remote，不代表固定模型版本的路由评测结果。
 
 在 Emacs 配置中启用公共代码上下文：
 
@@ -230,5 +235,5 @@ emacs -Q --batch -l tests/run-tests.el emacs-gtd-assistant-tests.el
 (emacs-code-navigator-agent-shell-enable)
 ```
 
-Git Review、Denote、独立 GTD 捕获都不注册回合动作；用户在 agent-shell
+Git Review、Denote、Agenda Workspace 派发都不注册回合动作；用户在 agent-shell
 对话中表达相应意图后，由 Agent 依据 skill 元数据直接触发并执行。

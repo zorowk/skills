@@ -15,13 +15,13 @@
 (require 'test-helper)
 
 (skill-tests-load-many
- '("tests/emacs-gtd-assistant-tests.el"
+ '("tests/agenda-workspace-tests.el"
    "tests/git-commit-tests.el"
    "tests/org-blog-exporter-tests.el"))
 
 (setq skill-tests-workflow-observations nil)
 (let ((stats (ert-run-tests-batch
-              '(member gtd-query-mutation-creates-id-only-after-authorization
+              '(member agenda-workspace-workflow-note-decide-answer
                        git-context-paths-exclude-unrelated-untracked-content
                        blog-push-failure-retains-commit-and-resumes-without-another-commit))))
   (prin1 (reverse skill-tests-workflow-observations))

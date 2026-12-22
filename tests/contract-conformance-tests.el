@@ -9,15 +9,12 @@
    "common/scripts/skill-runtime.el"
    "common/scripts/skill-git.el"
    "emacs-code-navigator/scripts/emacs-code-navigator.el"
-   "emacs-gtd-assistant/scripts/emacs-gtd-assistant.el"
    "denote-scribe/scripts/denote-scribe.el"
    "org-blog-exporter/scripts/org-blog-exporter.el"
    "git-commit/scripts/ai-git-commit.el"))
 
 (defvar denote-scribe-notes-directory)
 (defvar denote-scribe-git-directory)
-(defvar emacs-gtd-directory)
-(defvar emacs-gtd-file)
 (defvar org-id-locations-file)
 (defvar skill-git-message-column)
 (defvar skill-runtime-api-version)
@@ -29,10 +26,6 @@
      :required-operations
      (symbols region imenu file-state workspace-symbol xref locate locate-many
               diagnostics))
-    (:name gtd
-     :call emacs-gtd-execute
-     :required-operations (preflight)
-     :paged-operations (list))
     (:name denote
      :call denote-scribe-run
      :required-operations (preflight)
@@ -46,9 +39,7 @@
   "Facade entry points and cross-facade contract expectations.")
 
 (defconst skill-contract-test-destructive-requests
-  '((:facade gtd :operation delete
-     :request (:operation delete :id "sample"))
-    (:facade blog :operation publish
+  '((:facade blog :operation publish
      :request (:operation publish))
     (:facade git :operation commit
      :request (:operation commit)))
@@ -236,22 +227,15 @@
 (ert-deftest preflight-operations-return-standard-envelopes ()
   (let* ((root (make-temp-file "skill-preflight-" t))
          (notes (expand-file-name "notes" root))
-         (gtd (expand-file-name "gtd" root))
-         (emacs-gtd-directory gtd)
-         (emacs-gtd-file "gtd.org")
          (org-id-locations-file (expand-file-name "org-id-locations" root))
          (denote-scribe-notes-directory notes)
          (denote-scribe-git-directory root))
     (unwind-protect
         (progn
-          (dolist (directory (list notes gtd))
-            (make-directory directory))
-          (with-temp-file (expand-file-name emacs-gtd-file gtd)
-            (insert "* Tasks\n"))
+          (make-directory notes)
           (with-temp-file org-id-locations-file (insert "()\n"))
           (dolist (result
-                   (list (denote-scribe-run '(:operation preflight))
-                         (emacs-gtd-execute '(:operation preflight))))
+                   (list (denote-scribe-run '(:operation preflight))))
             (should (memq (plist-get result :status) '(ok blocked)))
             (should (eq (plist-get result :operation) 'preflight))
             (should (plist-member result :data))))
@@ -318,14 +302,7 @@
         (should-not (plist-get result :effects))))))
 
 (ert-deftest facade-pagination-and-boolean-parameters-fail-before-domain-work ()
-  (dolist (entry '((gtd (:operation list :limit "three"))
-                   (gtd (:operation list :limit 0))
-                   (gtd (:operation list :offset -1))
-                   (gtd (:operation list :include-done yes))
-                   (gtd (:operation list :states (1)))
-                   (gtd (:operation list :tags "tag"))
-                   (gtd (:operation resolve :query 3))
-                   (denote (:operation list :limit "three"))
+  (dolist (entry '((denote (:operation list :limit "three"))
                    (denote (:operation list :offset -1))
                    (blog (:operation export :authorization explicit :limit "three"))
                    (blog (:operation publish :authorization explicit :offset -1))
@@ -348,7 +325,7 @@
 
 (ert-deftest facade-reload-refreshes-already-loaded-support-code ()
   (dolist (file '("emacs-code-navigator/scripts/emacs-code-navigator.el"
-                  "emacs-gtd-assistant/scripts/emacs-gtd-assistant.el"
+                  "agenda-workspace/scripts/agenda-workspace.el"
                   "denote-scribe/scripts/denote-scribe.el"
                   "git-commit/scripts/ai-git-commit.el"
                   "org-blog-exporter/scripts/org-blog-exporter.el"))
