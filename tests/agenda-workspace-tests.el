@@ -560,6 +560,28 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
          (:name "decision enters DECIDING" :passed t)
          (:name "answer returns to TODO with resume marker" :passed t))))))
 
+(ert-deftest agenda-workspace-answer-command-uses-org-point ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** DECIDING 3856: Decide from org :BUG: :FLAGGED:\n"
+       ":PROPERTIES:\n:ID: task-answer\n:DIR: " dir "\n"
+       ":THEFLAGGINGNOTE: Need input\n:END:\n"))
+    (with-current-buffer (find-file-noselect file)
+      (org-with-wide-buffer
+       (goto-char (point-min))
+       (re-search-forward "^\\*\\* DECIDING ")
+       (beginning-of-line)
+       (cl-letf (((symbol-function 'read-string)
+                  (lambda (&rest _) "answer from command")))
+         (agenda-workspace-runner-answer-at-point))
+       (goto-char (point-min))
+       (re-search-forward "^\\*\\* TODO ")
+       (should (equal (org-entry-get nil "ID") "task-answer"))
+       (should (stringp (org-entry-get nil "AGENT_RESUME")))
+       (should (string-match-p "answer from command" (buffer-string)))))))
+
 (ert-deftest agenda-workspace-preflight-checks-agenda-files ()
   (agenda-workspace-tests-with-file
     (let ((ok (agenda-workspace-execute '(:operation preflight))))
