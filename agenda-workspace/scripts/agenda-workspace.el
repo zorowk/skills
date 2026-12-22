@@ -339,7 +339,6 @@ resumes it by AGENT_SESSION."
                         (concat previous "\n\n" entry)
                       entry)))
          (skill-org-set-flagging-note note)
-         (org-entry-delete nil "AGENT_TOKEN")
          (org-entry-delete nil "AGENT_RESUME")
          (org-todo "TODO")
          (agenda-workspace--snapshot))))))
@@ -429,55 +428,50 @@ text parse."
      facade id token
      facade id token)))
 
-(defun agenda-workspace--prompt (id token context &optional resuming)
+(defun agenda-workspace--prompt (id token context &optional resuming new-token)
   "Build the English task prompt for ID under TOKEN and CONTEXT.
 
 When RESUMING is non-nil, agent-shell restores the session history itself;
-this prompt only adds the task identity, the pending flagging note, the
-execution rules, and the facade call templates."
+return only the pending flagging note (and, when NEW-TOKEN is non-nil, the
+fresh token), or nil when there is nothing to send."
   (org-back-to-heading t)
-  (let* ((title (org-get-heading t t t t))
-         (priority (org-entry-get nil "PRIORITY"))
-         (tags (org-get-tags nil t))
-         (scheduled (org-entry-get nil "SCHEDULED"))
-         (deadline (org-entry-get nil "DEADLINE"))
-         (dir (org-entry-get nil "DIR"))
-         (body (agenda-workspace--entry-body))
-         (notes (skill-org-log-notes))
-         (user-notes (seq-remove #'agenda-workspace--ai-note-p notes))
-         (ai-notes (seq-filter #'agenda-workspace--ai-note-p notes))
-         (flag-note (skill-org-flagging-note))
+  (let* ((flag-note (skill-org-flagging-note))
          (flag-note (and (stringp flag-note)
                          (not (string-empty-p (string-trim flag-note)))
                          (replace-regexp-in-string
-                          "\\\\n" "\n" (string-trim flag-note))))
-         (worktrees (plist-get context :worktrees))
-         (document-only (plist-get context :document-only))
-         (rules
-          (concat
-           "Execution rules:\n"
-           "- Do not edit Org files directly; write all state and records through the Elisp facade below.\n"
-           "- Do not commit, push, merge, or reset the source repository.\n"
-           "- For code tasks only modify the listed worktrees; never touch the source repository or files outside the task directory. Pure document tasks are read-only.\n"
-           "- End every turn by successfully calling `decide` or `complete` (use `decide` only when you need an answer from the user).\n"
-           "- Keep temporary progress and questions in the flagging note with `progress`/`decide`; use `note` only for durable analysis conclusions in LOGBOOK, and `complete` for the final result.")))
+                          "\\\\n" "\n" (string-trim flag-note)))))
     (if resuming
+        (let ((parts
+               (delq nil
+                     (list
+                      (when flag-note
+                        (format "User message for Org task %s:\n%s" id flag-note))
+                      (when new-token
+                        (format "Task %s is WORKING again. Token: %s" id token))))))
+          (and parts (string-join parts "\n\n")))
+      (let* ((title (org-get-heading t t t t))
+             (priority (org-entry-get nil "PRIORITY"))
+             (tags (org-get-tags nil t))
+             (scheduled (org-entry-get nil "SCHEDULED"))
+             (deadline (org-entry-get nil "DEADLINE"))
+             (dir (org-entry-get nil "DIR"))
+             (body (agenda-workspace--entry-body))
+             (notes (skill-org-log-notes))
+             (user-notes (seq-remove #'agenda-workspace--ai-note-p notes))
+             (ai-notes (seq-filter #'agenda-workspace--ai-note-p notes))
+             (worktrees (plist-get context :worktrees))
+             (document-only (plist-get context :document-only))
+             (rules
+              (concat
+               "Execution rules:\n"
+               "- Do not edit Org files directly; write all state and records through the Elisp facade below.\n"
+               "- Do not commit, push, merge, or reset the source repository.\n"
+               "- For code tasks only modify the listed worktrees; never touch the source repository or files outside the task directory. Pure document tasks are read-only.\n"
+               "- End every turn by successfully calling `decide` or `complete` (use `decide` only when you need an answer from the user).\n"
+               "- Keep temporary progress and questions in the flagging note with `progress`/`decide`; use `note` only for durable analysis conclusions in LOGBOOK, and `complete` for the final result.")))
         (string-join
          (delq nil
                (list
-                (format "Resuming the existing agent-shell session for Org task %s." id)
-                (format "Title: %s" title)
-                (format "Task directory (DIR): %s" dir)
-                (if flag-note
-                    (format "Pending communication in the flagging note:\n%s"
-                            flag-note)
-                  "No pending user message in the flagging note. Continue from the restored session history.")
-                rules
-                (agenda-workspace--prompt-commands id token)))
-         "\n\n")
-      (string-join
-       (delq nil
-             (list
               (format "You are the execution agent for Org task %s." id)
               (format "Title: %s" title)
               (when priority (format "Priority: %s" priority))
@@ -518,7 +512,7 @@ execution rules, and the facade call templates."
                          ai-notes "\n\n")))
               rules
               (agenda-workspace--prompt-commands id token)))
-       "\n\n"))))
+         "\n\n")))))
 
 (defun agenda-workspace--task-state (id)
   "Return Org TODO state for task ID, or nil when unavailable."

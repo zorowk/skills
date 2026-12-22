@@ -32,12 +32,15 @@ Report the server unavailable only if an unsandboxed call fails.
 - Triggering is done by the user from `org-agenda` with `W`; do not
   create, split, schedule, or rewrite tasks, and do not dispatch by scanning
   Org files from chat.
-- `W` only accepts `TODO` entries; it claims the task into `WORKING`,
-  prepares worktrees, starts or resumes its agent-shell session, and sends an
-  English prompt with the entry's title, properties, body, LOGBOOK conclusions
-  and pending flagging note. When `AGENT_SESSION` exists, session restoration
-  is delegated to agent-shell. Invalid tasks enter `DECIDING` with a reason and
-  flagging note.
+- `W` only accepts `TODO` entries. Without `AGENT_SESSION` it starts a new
+  agent-shell session and sends a full English prompt with the title,
+  properties, body, LOGBOOK (user analysis and kept conclusions), pending
+  flagging note, worktree mapping, rules, and call templates. With
+  `AGENT_SESSION` it lets agent-shell restore the session history and sends
+  only the pending flagging note; if the note is empty nothing is sent. If
+  restore fails (for example on another machine without the session), it falls
+  back to a new session with the full prompt. Invalid tasks enter `DECIDING`
+  with a reason and flagging note.
 - Task agents only call `note`, `progress`, `decide`, or `complete` with the
   task ID and runtime token provided in their prompt. A stale token or
   non-`WORKING` state is rejected; do not retry blindly or forge tokens.

@@ -255,6 +255,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
            (goto-char (point-min))
            (re-search-forward "^\\*\\* TODO ")
            (should-not (org-entry-get nil "AGENT_RESUME"))
+           (should (equal (org-entry-get nil "AGENT_TOKEN") "old-token"))
            (should (null (skill-org-log-notes)))))
         (kill-buffer buffer))
       (let ((second
@@ -365,7 +366,7 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
        "* Tasks\n"
        "** TODO 3856: Resume task :BUG:FLAGGED:\n"
        ":PROPERTIES:\n:ID: task-3856\n:DIR: " dir "\n:AGENT: omp\n"
-       ":AGENT_SESSION: sess-1\n"
+       ":AGENT_TOKEN: existing-token\n:AGENT_SESSION: sess-1\n"
        ":THEFLAGGINGNOTE: Need input\\n\\nUser answer: use approach B\n:END:\n"
        ":LOGBOOK:\n"
        "- Note taken on [2026-12-22 Tue 10:00] \\\\\n"
@@ -387,10 +388,11 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
           (should (agenda-workspace-tests-subscription stubs 'session-restored))
           (should (agenda-workspace-tests-fire stubs 'session-restored))
           (let ((prompt (plist-get (car (plist-get stubs :prompts)) :text)))
-            (should (string-match-p
-                     "Resuming the existing agent-shell session" prompt))
-            (should (string-match-p "User answer: use approach B" prompt))
-            (should (string-match-p "emacsclient --eval" prompt))
+            (should (equal prompt
+                           (concat "User message for Org task task-3856:\n"
+                                   "Need input\n\nUser answer: use approach B")))
+            (should-not (string-match-p "emacsclient --eval" prompt))
+            (should-not (string-match-p "Execution rules" prompt))
             (should-not (string-match-p "old analysis" prompt)))
           (let ((buffer (find-file-noselect file)))
             (with-current-buffer buffer
@@ -401,7 +403,91 @@ VARS is a symbol bound to a plist with :subscriptions, :prompts,
                (should-not (org-entry-get nil "AGENT_RESUME"))
                (should-not (org-entry-get nil "THEFLAGGINGNOTE"))
                (should-not (member "FLAGGED" (org-get-tags nil t)))
-               (should (stringp (org-entry-get nil "AGENT_TOKEN")))))))))))
+               (should (equal (org-entry-get nil "AGENT_TOKEN")
+                              "existing-token"))))))))))
+
+(ert-deftest agenda-workspace-session-resume-without-flag-note-sends-nothing ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Idle resume :BUG:\n"
+       ":PROPERTIES:\n:ID: task-idle\n:DIR: " dir "\n:AGENT: omp\n"
+       ":AGENT_TOKEN: keep-token\n:AGENT_SESSION: sess-1\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (cl-letf (((symbol-function 'agenda-workspace-runner--new-shell)
+                 (lambda (&rest _) (error "must resume, not start new")))
+                ((symbol-function 'agenda-workspace-runner--resume-shell)
+                 (lambda (_config _cwd session)
+                   (plist-put stubs :resumed-session session)
+                   (plist-get stubs :shell-buffer)))
+                ((symbol-function 'agent-shell-session-id)
+                 (lambda (&rest _) "sess-1")))
+        (let ((outcome (agenda-workspace-tests-start-at-point file)))
+          (should (eq (plist-get outcome :status) 'started))
+          (should (equal (plist-get stubs :resumed-session) "sess-1"))
+          (should (agenda-workspace-tests-fire stubs 'session-restored))
+          (should-not (plist-get stubs :prompts))
+          (with-current-buffer (find-file-noselect file)
+            (org-with-wide-buffer
+             (goto-char (point-min))
+             (re-search-forward "^\\*\\* WORKING ")
+             (should (equal (org-entry-get nil "AGENT_TOKEN") "keep-token"))
+             (should (equal (org-entry-get nil "AGENT_SESSION") "sess-1")))))))))
+
+(ert-deftest agenda-workspace-resume-failure-falls-back-to-new-session ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Fallback task :BUG:\n"
+       ":PROPERTIES:\n:ID: task-fallback\n:DIR: " dir "\n:AGENT: omp\n"
+       ":AGENT_TOKEN: existing-token\n:AGENT_SESSION: missing-session\n:END:\n"
+       "Task body from logbook\n"
+       ":LOGBOOK:\n"
+       "- Note taken on [2026-12-22 Tue 09:00] \\\\\n"
+       "  my own pre-analysis\n"
+       ":END:\n"))
+    (let ((fresh (generate-new-buffer " *aw-shell-new*")))
+      (unwind-protect
+          (agenda-workspace-tests-with-shell-stubs stubs
+            (cl-letf (((symbol-function 'agenda-workspace-runner--new-shell)
+                       (lambda (_config cwd)
+                         (plist-put stubs :launched-cwd cwd)
+                         (plist-put stubs :new-shell-count
+                                    (1+ (or (plist-get stubs :new-shell-count) 0)))
+                         fresh))
+                      ((symbol-function 'agenda-workspace-runner--resume-shell)
+                       (lambda (_config _cwd session)
+                         (plist-put stubs :resumed-session session)
+                         (plist-get stubs :shell-buffer)))
+                      ((symbol-function 'agent-shell-session-id)
+                       (lambda (&rest _) "new-session")))
+              (let ((outcome (agenda-workspace-tests-start-at-point file)))
+                (should (eq (plist-get outcome :status) 'started))
+                (should (equal (plist-get stubs :resumed-session)
+                               "missing-session")))
+              (should (agenda-workspace-tests-subscription stubs 'session-restored))
+              (agenda-workspace-tests-fire stubs 'error)
+              (should (= (plist-get stubs :new-shell-count) 1))
+              (should (agenda-workspace-tests-subscription stubs 'init-finished))
+              (agenda-workspace-tests-fire stubs 'init-finished)
+              (let ((prompt (plist-get (car (plist-get stubs :prompts)) :text)))
+                (should (string-match-p "You are the execution agent" prompt))
+                (should (string-match-p "Task body from logbook" prompt))
+                (should (string-match-p "my own pre-analysis" prompt))
+                (should-not (string-match-p "missing-session" prompt)))
+              (with-current-buffer (find-file-noselect file)
+                (org-with-wide-buffer
+                 (goto-char (point-min))
+                 (re-search-forward "^\\*\\* WORKING ")
+                 (should (equal (org-entry-get nil "AGENT_SESSION")
+                                "new-session"))
+                 (let ((token (org-entry-get nil "AGENT_TOKEN")))
+                   (should (stringp token))
+                   (should-not (equal token "existing-token")))))))
+        (when (buffer-live-p fresh)
+          (kill-buffer fresh))))))
 
 (ert-deftest agenda-workspace-dispatch-validation-failures-become-deciding ()
   (agenda-workspace-tests-with-file

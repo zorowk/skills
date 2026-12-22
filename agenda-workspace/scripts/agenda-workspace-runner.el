@@ -28,7 +28,7 @@
 (declare-function agenda-workspace--files "agenda-workspace" ())
 (declare-function agenda-workspace--mutate "agenda-workspace" (id fn))
 (declare-function agenda-workspace--prompt "agenda-workspace"
-                  (id token context &optional resuming))
+                  (id token context &optional resuming new-token))
 (declare-function agenda-workspace--fail-task "agenda-workspace"
                   (id token reason))
 (declare-function agenda-workspace--task-state "agenda-workspace" (id))
@@ -141,6 +141,10 @@ create it inside DIR named <repo>-<suffix>."
          (dir-raw (org-entry-get nil "DIR"))
          (agent-raw (or (org-entry-get nil "AGENT")
                         agenda-workspace-default-agent))
+         (raw-token (org-entry-get nil "AGENT_TOKEN"))
+         (token (and (stringp raw-token)
+                     (not (string-empty-p raw-token))
+                     raw-token))
          (session (org-entry-get nil "AGENT_SESSION")))
     (let ((bug (member "BUG" tags))
           (task (member "TASK" tags)))
@@ -170,6 +174,7 @@ create it inside DIR named <repo>-<suffix>."
                    'new)))
       (list :id id :title title :tags tags :dir dir-raw
             :agent actual-agent :config config :mode mode
+            :token (and (eq mode 'resume) token)
             :session (and (stringp session)
                           (not (string-empty-p session))
                           session)
@@ -194,11 +199,18 @@ create it inside DIR named <repo>-<suffix>."
   (agenda-workspace-runner--refresh-modeline))
 
 (defun agenda-workspace-runner--claim-task (info batch-id)
-  "Claim task INFO into WORKING with a fresh token before slow work."
-  (let ((token (org-id-uuid)))
+  "Claim task INFO into WORKING before slow work.
+
+Resume mode keeps the existing token so the restored session can keep using
+the token from its history; a new token is generated when missing."
+  (let* ((existing (and (eq (plist-get info :mode) 'resume)
+                        (plist-get info :token)))
+         (generated (not existing))
+         (token (or existing (org-id-uuid))))
     (atomic-change-group
       (org-entry-put nil "AGENT" (plist-get info :agent))
-      (org-entry-put nil "AGENT_TOKEN" token)
+      (unless existing
+        (org-entry-put nil "AGENT_TOKEN" token))
       (org-entry-delete nil "AGENT_RESUME")
       (when (eq (plist-get info :mode) 'new)
         (org-entry-delete nil "AGENT_SESSION"))
@@ -212,7 +224,8 @@ create it inside DIR named <repo>-<suffix>."
                    :info info :context nil)
              agenda-workspace-runner--tasks)
     (agenda-workspace-runner--refresh-modeline)
-    (plist-put info :token token)))
+    (plist-put info :token token)
+    (plist-put info :token-generated generated)))
 
 (defun agenda-workspace-runner--prepare-worktrees (info)
   "Prepare worktrees for INFO and return context plist."
@@ -302,13 +315,16 @@ create it inside DIR named <repo>-<suffix>."
                   (format "Task %s left WORKING or its token is stale" id)
                   :target-type 'agenda-task :target id
                   :retry 'never :required-action 'refresh-state))
-               (let ((text (agenda-workspace--prompt id token context resuming)))
+               (let ((text (agenda-workspace--prompt
+                            id token context resuming
+                            (plist-get info :token-generated))))
                  (org-entry-put nil "AGENT_SESSION" session-id)
                  (org-entry-delete nil "AGENT_RESUME")
                  (skill-org-clear-flagging-note)
                  text)))))
-    (agent-shell--insert-to-shell-buffer
-     :shell-buffer buffer :text prompt :submit t :no-focus t)
+    (when (and (stringp prompt) (not (string-empty-p prompt)))
+      (agent-shell--insert-to-shell-buffer
+       :shell-buffer buffer :text prompt :submit t :no-focus t))
     prompt))
 
 (defun agenda-workspace-runner--on-ready (id token buffer)
@@ -412,13 +428,68 @@ create it inside DIR named <repo>-<suffix>."
                  (agenda-workspace-runner--on-turn-complete id token)))
     (agent-shell-subscribe-to
      :shell-buffer buffer :event 'error
-     :on-event (lambda (_event)
-                 (agenda-workspace-runner--fail-runtime
-                  id token "agent-shell reported an error")))
+     :on-event
+     (lambda (_event)
+       (let ((runtime (gethash id agenda-workspace-runner--tasks)))
+         (if (and runtime
+                  (equal token (plist-get runtime :token))
+                  (eq (plist-get runtime :phase) 'restoring))
+             (agenda-workspace-runner--fallback-new-session id token buffer)
+           (agenda-workspace-runner--fail-runtime
+            id token "agent-shell reported an error")))))
+    (when (eq (plist-get info :mode) 'resume)
+      (agent-shell-subscribe-to
+       :shell-buffer buffer :event 'status-changed
+       :on-event
+       (lambda (event)
+         (when (eq (map-elt (map-elt event :data) :status) 'failed)
+           (agenda-workspace-runner--fallback-new-session id token buffer)))))
     (agent-shell-subscribe-to
      :shell-buffer buffer :event 'clean-up
      :on-event (lambda (_event)
                  (agenda-workspace-runner--on-clean-up id token)))))
+
+(defun agenda-workspace-runner--fallback-new-session (id token buffer)
+  "Start a new agent-shell session when resuming ID under TOKEN fails.
+
+Used when the saved session is unavailable locally (for example after
+switching machines): drop AGENT_SESSION, rotate the token so stale
+callbacks are ignored, and launch a fresh session with the full prompt."
+  (let ((runtime (gethash id agenda-workspace-runner--tasks)))
+    (when (and runtime
+               (equal token (plist-get runtime :token))
+               (eq (plist-get runtime :phase) 'restoring))
+      (agenda-workspace-runner--cancel-timer (plist-get runtime :timer))
+      (condition-case err
+          (let* ((new-token (org-id-uuid))
+                 (info (plist-get runtime :info))
+                 (new-info (plist-put (plist-put (copy-sequence info)
+                                                 :mode 'new)
+                                      :token new-token)))
+            (agenda-workspace--mutate
+             id
+             (lambda ()
+               (org-entry-delete nil "AGENT_SESSION")
+               (org-entry-put nil "AGENT_TOKEN" new-token)))
+            (puthash id
+                     (plist-put (plist-put runtime :token new-token)
+                                :info new-info)
+                     agenda-workspace-runner--tasks)
+            (puthash id
+                     (plist-put (plist-put (gethash id agenda-workspace-runner--tasks)
+                                           :phase 'starting)
+                                :buffer nil)
+                     agenda-workspace-runner--tasks)
+            (when (and (buffer-live-p buffer) (not (minibufferp buffer)))
+              (ignore-errors (kill-buffer buffer)))
+            (agenda-workspace-runner--launch id new-token)
+            t)
+        (error
+         (agenda-workspace-runner--fail-runtime
+          id token
+          (format "Failed to start a new session after resume failed: %s"
+                  (error-message-string err)))
+         nil)))))
 
 (defun agenda-workspace-runner--launch (id token)
   "Launch or resume agent-shell for task ID under TOKEN."

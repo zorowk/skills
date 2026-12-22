@@ -23,7 +23,7 @@ prompt 发送给 agent-shell。无需聊天 agent 读取文件、解析文档或
 - =W=：对当前 TODO 条目启动 agent-shell 并发送条目内容；非 TODO 状态拒绝执行。
 - =C-c C-j=：跳转到条目对应的 agent-shell buffer；不存在时按 =:AGENT_SESSION:= 恢复。
 - =C-c C-r=：回答当前 =DECIDING= 条目，把回答追加到 flagging note 并回 =TODO=；
-  不写 LOGBOOK，也不清 flag（flag 在恢复会话提交 prompt 后消费清除）。
+  不写 LOGBOOK，也不清 flag（flag 在恢复会话提交后消费清除）；token 保留给恢复会话复用。
 
 * Facade 操作
 | 操作 | 调用方 | 行为 |
@@ -35,7 +35,7 @@ prompt 发送给 agent-shell。无需聊天 agent 读取文件、解析文档或
 | =progress= | 任务内 agent | 更新 =THEFLAGGINGNOTE= 临时进度并设置 =FLAGGED= |
 | =decide= | 任务内 agent | 把待用户回答的问题写入 flagging note，状态转 =DECIDING= |
 | =complete= | 任务内 agent | 写入带 =[AI:<agent>] [result]= 的 LOGBOOK 结果，状态转 =REVIEW=，清除 flagging note |
-| =answer= | 用户 agenda 命令 | 把用户回答追加到 flagging note，清除 token，状态回 =TODO= |
+| =answer= | 用户 agenda 命令 | 把用户回答追加到 flagging note，保留 token，状态回 =TODO= |
 
 =note=、=progress=、=decide=、=complete= 必须同时提供任务 ID 与 =WORKING= 任务当前
 的 =AGENT_TOKEN=；状态不符或 token 过期返回结构化 =conflict=，不修改 Org。
@@ -46,13 +46,17 @@ prompt 发送给 agent-shell。无需聊天 agent 读取文件、解析文档或
   一个 BUG/TASK tag、本地 =DIR= 存在、agent 配置可用，再原子认领为 =WORKING= 并写入
   新 token，之后才执行 fetch/worktree/启动会话；没有 =AGENT_SESSION= 才新建会话，
   有 =AGENT_SESSION= 则交给 agent-shell 恢复原会话。
-- 初始 prompt 全部使用英文，由 Elisp 从当前条目直接生成，包含标题、属性、正文、
-  LOGBOOK 结论、待处理 flagging note、仓库到 worktree 的映射、执行边界以及带
-  ID/token 的调用模板；恢复时的 prompt 只带任务身份、flagging note 与调用模板，
-  会话历史由 agent-shell 恢复。不需要 agent 自己读取 Org 文档或解析文件。
+- 新建会话的 prompt 全部使用英文，由 Elisp 从当前条目直接生成，包含标题、属性、
+  正文、LOGBOOK（用户写的分析与保留的结论）、待处理 flagging note、仓库到 worktree
+  的映射、执行边界以及带 ID/token 的调用模板；不需要 agent 自己读取 Org 文档或
+  解析文件，也能在另一台机器上仅靠 LOGBOOK 继续任务。
+- 恢复会话时由 agent-shell 恢复历史会话，agenda-workspace 不重发正文/LOGBOOK/规则；
+  只在 flagging note 非空时发送最小的用户消息，为空则不向会话发送任何内容。恢复沿用
+  原 =AGENT_TOKEN=，避免历史 prompt 中的 token 失效。
 - 新会话在 =init-finished= 后写入 =AGENT_SESSION= 并提交 prompt；恢复会话在
-  =session-restored= 后提交恢复 prompt 并清除 flagging note/FLAGGED。初始化超时或
-  事件失败进入 =DECIDING=。
+  =session-restored= 后提交可选的 flagging note 并清除 flagging note/FLAGGED。
+  若 agent-shell 恢复失败（如本机没有该 session），会清除旧 =AGENT_SESSION=、轮换
+  token 并以完整 prompt 新建会话；初始化超时或事件失败进入 =DECIDING=。
 - 正常完成路径由同步的 =emacsclient= 调用把状态改为 =REVIEW=/=DECIDING=；
   =turn-complete= 只在任务仍为 =WORKING= 时启动宽限计时，到期仍未调用 =decide= 或
   =complete= 才进入 =DECIDING=。所有事件回调校验任务 ID、token 和当前状态。
