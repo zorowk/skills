@@ -71,7 +71,7 @@ flowchart TB
 
 Agenda Workspace 的 schema、状态机、Org 记录、workflow 阶段定义与 prompt 生成集中在
 `agenda-workspace.el`；派发、阶段调度、agent-shell 生命周期、codex 并发队列、worktree 与
-批次状态由 `agenda-workspace-runner.el` 管理。`init-llm.el` 负责技能加载与 mode line 注册。
+批次状态由 `agenda-workspace-runner.el` 管理。`common/scripts/skill-emacs.el` 负责按需加载集成与注册 mode line。
 `init-org.el` 负责捕获模板、快捷键与 Org 钩子。共享 Org 与 Git 能力分别来自
 `skill-org.el` 与 `skill-git.el`。未指定 agent 或工作流的任务按 omp、codex、antigravity 顺序预检。
 显式选择和已有会话保持原 agent。同一批次 codex
@@ -237,11 +237,14 @@ emacs -Q --batch -l tests/run-tests.el agenda-workspace-tests.el
 检查项与真实 facade 成本：agenda-workspace 的 note/progress/decide/answer 协议、限定路径的
 Git context、博客推送失败后的恢复。它们使用临时文件与本地 Git remote，不代表固定模型版本的路由评测结果。
 
-在 Emacs 配置中启用公共代码上下文：
+在 Emacs 配置中通过统一入口启用可选集成。Org 加载后接入 Agenda Workspace，
+agent-shell 加载后启用代码上下文。缺少单个技能时跳过对应集成。
 
 ```elisp
-(load "/path/to/skills/emacs-code-navigator/scripts/agent-shell-code-context.el")
-(emacs-code-navigator-agent-shell-enable)
+(let ((dirs '("~/Documents/skills/")))
+  (when-let* ((entry (locate-file "common/scripts/skill-emacs.el" dirs)))
+    (require 'skill-emacs entry)
+    (skill-emacs-enable dirs)))
 ```
 
 Git Review、Denote、Agenda Workspace 派发都不注册回合动作；用户在 agent-shell

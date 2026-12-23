@@ -7,7 +7,7 @@
 - 在聊天中明确要求处理某个 tag 时，由 agent 调用 facade 的 =dispatch= 操作
   （=:tag "BUG" :authorization explicit=），由 Elisp 扫描 TODO 条目并按 tag 派发。
 
-=init-llm.el= 在 Org 加载后引入可选 runner 并注册 mode line。
+=init-llm.el= 只调用 =common/scripts/skill-emacs.el=，由该入口在 Org 加载后引入 runner 并注册 mode line。
 =init-org.el= 配置 Org 和 Agenda 的快捷键、捕获模板与状态钩子。没有安装技能时仍可正常使用 Org。
 
 * 任务条目
