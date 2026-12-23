@@ -99,7 +99,7 @@ LOGBOOK、临时沟通到 flagging note 与 `REVIEW`/`DECIDING` 状态；`C-c C-
 `C-c C-r` 回答 `DECIDING` 任务，`K` 取消当前 `WORKING` 任务的运行并转入 `DECIDING`。
 批量派发在 modeline 显示 `⚙ done/total`；不自动创建任务，不自动 commit/push，也不自动把
 任务标为 `DONE`。任务端和聊天端都通过 `emacsclient --eval` 调用 Elisp facade，没有外部
-`taskctl` 命令。配置与数据约定见[工作流说明](agenda-workspace/references/workflow.org)。
+`taskctl` 命令。
 
 用户在 agent-shell 对话中要求记录当前讨论时，Agent 触发 `denote-scribe`，生成
 按批判性思维要求组织、结构随内容选择的笔记提案，确认后创建 Denote，不主动建议创建任务。

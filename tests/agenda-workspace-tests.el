@@ -348,6 +348,27 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
       (should (= (hash-table-count agenda-workspace-runner--tasks) 0))
       (should-not (agenda-workspace-runner-mode-line)))))
 
+(ert-deftest agenda-workspace-context-edit-scope-and-session ()
+  (let* ((agenda-workspace-runner--tasks (make-hash-table :test #'equal))
+         (stage (list :edits t))
+         (context (list :cwd default-directory :document-only nil
+                        :worktrees '((:worktree "/work/task"))))
+         (session "active"))
+    (puthash "id" (list :phase 'running :buffer (current-buffer)
+                        :info (list :title "Task" :stage stage) :context context)
+             agenda-workspace-runner--tasks)
+    (cl-letf (((symbol-function 'agent-shell-session-id) (lambda (&rest _) session)))
+      (cl-flet ((scope () (plist-get (agenda-workspace-runner-context
+                                      default-directory "Task") :editable-worktrees)))
+        (should (equal (scope) '("/work/task")))
+        (plist-put stage :edits nil)
+        (should-not (scope))
+        (plist-put stage :edits t)
+        (plist-put context :document-only t)
+        (should-not (scope))
+        (setq session nil)
+        (should-error (scope) :type 'user-error)))))
+
 (ert-deftest agenda-workspace-dispatch-runs-new-session-and-is-idempotent ()
   (agenda-workspace-tests-with-file
     (with-temp-file file

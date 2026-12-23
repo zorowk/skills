@@ -492,12 +492,18 @@ create it inside DIR named <repo>-<suffix>."
            (push (list :id id :session (agent-shell-session-id :shell-buffer buffer)
                        :stage (plist-get info :stage)
                        :next-stage (plist-get info :next-stage)
+                       :editable-worktrees
+                       (unless (agenda-workspace-runner--read-only-p info context)
+                         (mapcar (lambda (entry) (plist-get entry :worktree))
+                                 (plist-get context :worktrees)))
                        :document-only (plist-get context :document-only)
                        :worktrees (plist-get context :worktrees))
                  matches))))
      agenda-workspace-runner--tasks)
     (unless (= (length matches) 1)
       (user-error "Expected one running agenda task, found %d" (length matches)))
+    (unless (org-string-nw-p (plist-get (car matches) :session))
+      (user-error "Running agenda task has no session"))
     (car matches)))
 
 (defun agenda-workspace-runner--finalize-submit (runtime buffer session-id)
