@@ -9,7 +9,7 @@ Denote、Org agenda 任务调度、Org 导出和 Magit 等能力封装成可验�
 | --- | --- | --- |
 | [`denote-scribe`](denote-scribe/SKILL.md) | 将确认的技术讨论保存为 Denote 笔记，支持按明确要求关联 Org 任务。 | “输出 Denote 报告” |
 | [`emacs-code-navigator`](emacs-code-navigator/SKILL.md) | 将运行中的 Emacs 作为能力注册表和代码上下文来源：区分 live buffer 与磁盘内容并报告来源和分歧，同时支持 Help、项目搜索、Imenu、xref、Eldoc/Eglot 和 Flymake。 | “Emacs 里有什么函数能完成这个任务？”“查看这个符号的文档和源码” |
-| [`agenda-workspace`](agenda-workspace/SKILL.md) | 在 org-agenda 中按 `W` 对当前 TODO 条目启动 agent-shell 并发送条目内容，回写 LOGBOOK、决策与状态。 | “看看这些任务现在到哪一步了” |
+| [`agenda-workspace`](agenda-workspace/SKILL.md) | 用户自建 Org agenda 任务；支持在 org-agenda 中按 `W` 启动单条任务，或按 tag 批量派发到 agent-shell；登记结论、决策、workflow 阶段，按需使用 codex 分析与审核。 | “处理 BUG”“看看这些任务现在到哪一步了” |
 | [`org-blog-exporter`](org-blog-exporter/SKILL.md) | 将 `~/Dropbox/notes` 中符合条件的 Org 笔记导出为静态 HTML；支持单篇、批量和全量导出。明确要求发布时，还可更新索引、复制并重写本地资源、提交并推送博客仓库。 | “预览这篇 Org 笔记”“发布博客” |
 | [`git-commit`](git-commit/SKILL.md) | 为任意仓库生成便于 AI 和人理解的提交信息；读取含未跟踪文件的实际 diff，按风险选择详细度，并可暂存和提交明确的文件集合。 | “生成 commit message”“提交这些修改” |
 
@@ -69,9 +69,13 @@ flowchart TB
     ORGCORE & GITCORE --> NATIVE
 ```
 
-Agenda Workspace 的 schema、状态机、Org 记录与 prompt 生成集中在
-`agenda-workspace.el`；派发、agent-shell 生命周期、worktree 与 agenda/modeline 集成在
-`agenda-workspace-runner.el`；共享 Org 与 Git 能力分别来自 `skill-org.el` 与 `skill-git.el`。
+Agenda Workspace 的 schema、状态机、Org 记录、workflow 阶段定义与 prompt 生成集中在
+`agenda-workspace.el`；派发、阶段调度、agent-shell 生命周期、codex 并发队列、worktree 与
+批次状态由 `agenda-workspace-runner.el` 管理。`init-llm.el` 负责技能加载与 mode line 注册。
+`init-org.el` 负责捕获模板、快捷键与 Org 钩子。共享 Org 与 Git 能力分别来自
+`skill-org.el` 与 `skill-git.el`。未指定 agent 或工作流的任务按 omp、codex、antigravity 顺序预检。
+显式选择和已有会话保持原 agent。同一批次 codex
+阶段并发限制为 1。
 Git context 的共同字段统一组装；博客的完整与分页模式共用一个结果封装函数。
 Denote 与 Org 任务的关联由 Agent 按用户要求分别调用入口完成。
 
@@ -85,13 +89,16 @@ project、scope、Eglot/Eldoc、少量 xref 定义和已有 Flymake 诊断。它
 合并提交，也不会因为修改过文件而自动触发审阅或提交。限定路径的 context 只返回这些路径
 的状态和内容；无关变更只报告数量，不暴露文件名。
 
-用户自己维护 Org agenda 任务；在 `org-agenda` 中按 `W` 可对当前 TODO 条目
-启动 agent-shell 并发送条目内容（由 Emacs 通过 agenda marker 与 Org API 直接取得内容，
-不要求 agent 读取文件、调用外部命令或解析文档）。任务在独立 agent-shell 会话中执行并
-回写关键结论到 LOGBOOK、临时沟通到 flagging note 与 `REVIEW`/`DECIDING` 状态；
-`C-c C-j` 跳转会话，`C-c C-r` 回答 `DECIDING` 任务，`K` 取消当前 `WORKING` 任务
-的运行并转入 `DECIDING`，会话恢复交给 agent-shell。它不自动创建任务，不自动 commit/push，也不自动把任务
-标为 `DONE`。任务端和聊天端都通过 `emacsclient --eval` 调用 Elisp facade，没有外部
+用户自己维护 Org agenda 任务；在 `org-agenda` 中按 `W` 可对当前 TODO 条目启动 agent-shell，
+或在聊天中明确要求处理某个 tag 时调用 facade 的 `dispatch` 按 tag 批量派发
+（由 Emacs 通过 agenda marker、Org API 与 tag 过滤取得内容，不要求 agent 读取文件或解析文档）。
+在任务属性抽屉中手动添加 `WORKFLOW`，可选择 codex 分析（`analyze`）、
+codex 分析后 omp 实施（`plan`）或 omp 实施后 codex 审核（`verify`），也支持 `finish`
+提前结束阶段。任务在独立 agent-shell 会话中执行，阶段共享 worktree，回写关键结论到
+LOGBOOK、临时沟通到 flagging note 与 `REVIEW`/`DECIDING` 状态；`C-c C-j` 跳转会话，
+`C-c C-r` 回答 `DECIDING` 任务，`K` 取消当前 `WORKING` 任务的运行并转入 `DECIDING`。
+批量派发在 modeline 显示 `⚙ done/total`；不自动创建任务，不自动 commit/push，也不自动把
+任务标为 `DONE`。任务端和聊天端都通过 `emacsclient --eval` 调用 Elisp facade，没有外部
 `taskctl` 命令。配置与数据约定见[工作流说明](agenda-workspace/references/workflow.org)。
 
 用户在 agent-shell 对话中要求记录当前讨论时，Agent 触发 `denote-scribe`，生成
@@ -174,7 +181,7 @@ token 仅在当前 Emacs 会话有效，最多保留最近 16 个，开始恢复
 
 - `denote-scribe`：Denote；
 - `emacs-code-navigator`：Emacs 的 `project`、`xref`、Imenu；Eglot 和 Flymake 为按需能力；
-- `agenda-workspace`：Org mode、`org-agenda`、`org-agenda-files` 中的任务、agent-shell；代码任务还需要 Magit/Git 与远端；
+- `agenda-workspace`：Org mode、`org-agenda`、`org-agenda-files` 中的任务、agent-shell；代码任务还需要 Magit/Git 与远端；使用 codex workflow 还需要 `codex` CLI、`codex-acp` 与已登录的 codex（omp 不可用时默认任务也可能使用 codex）；
 - `org-blog-exporter`：Org HTML exporter；发布流程还需要 Magit、Git 仓库和远端权限；
 - `git-commit`：Magit（用于从任意当前仓库收集提交证据）；
 - agent-shell 自动上下文：agent-shell 支持 `agent-shell-context-sources`；

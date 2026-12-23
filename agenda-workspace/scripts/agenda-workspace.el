@@ -59,6 +59,9 @@
                   (&optional create-id))
 (declare-function skill-org-compact-item "../../common/scripts/skill-org" (item))
 (declare-function skill-org-id-marker "../../common/scripts/skill-org" (id files))
+(declare-function skill-org-id-markers "../../common/scripts/skill-org" (id files))
+(declare-function agenda-workspace-runner-dispatch-tag "agenda-workspace-runner"
+                  (tag))
 (declare-function skill-org-add-note "../../common/scripts/skill-org"
                   (text &optional prefix))
 (declare-function skill-org-log-notes "../../common/scripts/skill-org" ())
@@ -72,9 +75,23 @@
   :group 'org)
 
 (defcustom agenda-workspace-default-agent
-  (if (executable-find "omp") "omp" "antigravity")
-  "Default agent identifier when a task has no AGENT property."
+  "omp"
+  "First agent to try before the standard fallback order."
   :type 'string
+  :group 'agenda-workspace)
+
+(defcustom agenda-workspace-workflows
+  '(("analyze" . ((:id "analysis" :agent "codex" :role "analysis" :edits nil)))
+    ("plan" . ((:id "analysis" :agent "codex" :role "analysis" :edits nil)
+               (:id "implement" :agent "omp" :role "implement" :edits t)))
+    ("verify" . ((:id "implement" :agent "omp" :role "implement" :edits t)
+                 (:id "review" :agent "codex" :role "review" :edits nil))))
+  "Named multi-stage workflows selected by a task's WORKFLOW property.
+
+Each workflow is a list of stage plists with :id, :agent, :role, and
+:edits.  Tasks without WORKFLOW use a single stage with AGENT or
+`agenda-workspace-default-agent'."
+  :type 'alist
   :group 'agenda-workspace)
 
 (defcustom agenda-workspace-query-limit 50
@@ -114,10 +131,22 @@
                     (:text non-empty-string))
             :effects (:mutated))
     (complete :closed t
-              :summary "Append the final result note to the LOGBOOK and enter REVIEW."
+              :summary "Append a stage result note; advance the workflow or enter REVIEW."
               :required (:id :session :text)
               :types ((:id non-empty-string) (:session non-empty-string)
                       (:text non-empty-string))
+              :effects (:mutated))
+    (finish :closed t
+            :summary "Append a result note, skip remaining workflow stages, and enter REVIEW."
+            :required (:id :session :text)
+            :types ((:id non-empty-string) (:session non-empty-string)
+                    (:text non-empty-string))
+            :effects (:mutated))
+    (dispatch :closed t
+              :summary "Dispatch TODO tasks matching TAG into agent-shell sessions."
+              :required (:tag :authorization)
+              :types ((:tag non-empty-string))
+              :choices ((:authorization explicit) (:tag "BUG" "TASK"))
               :effects (:mutated))
     (answer :closed t
             :summary "Store the user's answer in the flagging note and return the task to TODO."
@@ -174,6 +203,16 @@ String, list, and directory entries keep Org's semantics."
       (push "agent-shell is unavailable" errors)))
     (list :files files :errors (nreverse errors))))
 
+(defun agenda-workspace--dispatch-tag (tag)
+  "Dispatch all TODO tasks tagged TAG through the runner and return outcomes."
+  (unless (and (stringp tag) (not (string-empty-p (string-trim tag))))
+    (user-error "TAG must be a non-empty string"))
+  (unless (fboundp 'agenda-workspace-runner-dispatch-tag)
+    (load (expand-file-name "agenda-workspace-runner.el"
+                            agenda-workspace--directory)
+          nil t t))
+  (agenda-workspace-runner-dispatch-tag (string-trim tag)))
+
 (defun agenda-workspace--flagging-note-text ()
   "Return the current flagging note with encoded newlines decoded, or nil."
   (let ((note (skill-org-flagging-note)))
@@ -190,6 +229,8 @@ String, list, and directory entries keep Org's semantics."
             (list :dir (org-entry-get nil "DIR")
                   :agent (org-entry-get nil "AGENT")
                   :session (org-entry-get nil "AGENT_SESSION")
+                  :workflow (org-entry-get nil "WORKFLOW")
+                  :agent-stage (org-entry-get nil "AGENT_STAGE")
                   :flagged (and (member "FLAGGED" tags) t)
                   :flagging-note (agenda-workspace--flagging-note-text)
                   :file (cdr (assq 'file item))
@@ -204,6 +245,85 @@ String, list, and directory entries keep Org's semantics."
      (goto-char marker)
      (org-back-to-heading t)
      (agenda-workspace--snapshot))))
+
+(defun agenda-workspace--task-by-id (id)
+  "Return the task snapshot for ID across the managed agenda files."
+  (let ((marker (skill-org-id-marker id (agenda-workspace--files))))
+    (unwind-protect
+        (agenda-workspace--task-at-marker marker)
+      (set-marker marker nil))))
+
+(defun agenda-workspace--normalize-workflow-stages (name stages)
+  "Validate and normalize workflow NAME stage plists STAGES."
+  (unless (and (listp stages) stages)
+    (user-error "Workflow %s has no stages" name))
+  (let ((seen (make-hash-table :test #'equal))
+        (index 0)
+        result)
+    (dolist (stage stages)
+      (unless (listp stage)
+        (user-error "Workflow %s stage %d is not a plist" name index))
+      (let* ((role (plist-get stage :role))
+             (role (if (symbolp role) (symbol-name role) (or role "work")))
+             (id (plist-get stage :id))
+             (id (if (symbolp id) (symbol-name id) (or id role)))
+             (agent (plist-get stage :agent))
+             (agent (if (symbolp agent) (symbol-name agent) agent))
+             (edits (if (plist-member stage :edits)
+                        (and (plist-get stage :edits) t)
+                      t)))
+        (unless (and (stringp role) (not (string-empty-p role)))
+          (user-error "Workflow %s stage %d has an invalid role" name index))
+        (unless (and (stringp id) (not (string-empty-p id)))
+          (user-error "Workflow %s stage %d has an invalid id" name index))
+        (unless (and (stringp agent) (not (string-empty-p agent)))
+          (user-error "Workflow %s stage %s has no agent" name id))
+        (when (gethash id seen)
+          (user-error "Workflow %s has duplicate stage id: %s" name id))
+        (puthash id t seen)
+        (push (list :id id :agent agent :role role :edits edits) result))
+      (setq index (1+ index)))
+    (nreverse result)))
+
+(defun agenda-workspace--workflow-stages (workflow)
+  "Return normalized stages for WORKFLOW name, or nil when unset."
+  (let ((name (and (stringp workflow) (string-trim workflow))))
+    (when (and name (not (string-empty-p name)))
+      (let* ((pair (assoc-string name agenda-workspace-workflows t))
+             (stages (cdr pair)))
+        (unless pair
+          (user-error "Unknown WORKFLOW: %s" name))
+        (agenda-workspace--normalize-workflow-stages name stages)))))
+
+(defun agenda-workspace--task-stages (task)
+  "Return the ordered stages for task snapshot TASK."
+  (or (agenda-workspace--workflow-stages (plist-get task :workflow))
+      (let ((agent (plist-get task :agent)))
+        (list (list :id "work"
+                    :agent (if (and (stringp agent)
+                                    (not (string-empty-p (string-trim agent))))
+                               (string-trim agent)
+                             agenda-workspace-default-agent)
+                    :role "work"
+                    :edits t)))))
+
+(defun agenda-workspace--stage-index (task stages)
+  "Return TASK's current stage index within STAGES."
+  (let ((current (plist-get task :agent-stage)))
+    (or (and (stringp current)
+             (not (string-empty-p (string-trim current)))
+             (cl-position (string-trim current) stages
+                          :key (lambda (stage) (plist-get stage :id))
+                          :test #'equal))
+        0)))
+
+(defun agenda-workspace--current-stage (task stages)
+  "Return TASK's current stage plist from STAGES."
+  (nth (agenda-workspace--stage-index task stages) stages))
+
+(defun agenda-workspace--next-stage (task stages)
+  "Return TASK's next stage plist from STAGES, or nil when final."
+  (nth (1+ (agenda-workspace--stage-index task stages)) stages))
 
 (defun agenda-workspace--ensure-id ()
   "Return current task ID, creating and saving one when missing."
@@ -229,11 +349,12 @@ String, list, and directory entries keep Org's semantics."
             (and (= (length matches) 1) id)
           (mapc (lambda (marker) (set-marker marker nil)) matches))))))
 
-(defun agenda-workspace--claim-task (id agent mode)
+(defun agenda-workspace--claim-task (id agent mode &optional stage)
   "Claim task ID into WORKING for AGENT under dispatch MODE.
 
 MODE is `new' or `resume'; new sessions clear any saved AGENT_SESSION,
-resume sessions keep it.  Also remove obsolete AGENT_TOKEN properties."
+resume sessions keep it.  Optional STAGE records AGENT_STAGE for a
+workflow task.  Also remove obsolete AGENT_TOKEN properties."
   (agenda-workspace--mutate
    id
    (lambda ()
@@ -246,6 +367,8 @@ resume sessions keep it.  Also remove obsolete AGENT_TOKEN properties."
           :retry 'never :required-action 'refresh-state)))
      (org-entry-put nil "AGENT" agent)
      (org-entry-delete nil "AGENT_TOKEN")
+     (when (and (stringp stage) (not (string-empty-p stage)))
+       (org-entry-put nil "AGENT_STAGE" stage))
      (when (eq mode 'new)
        (org-entry-delete nil "AGENT_SESSION"))
      (agenda-workspace--set-todo-state "WORKING")
@@ -297,29 +420,33 @@ resume sessions keep it.  Also remove obsolete AGENT_TOKEN properties."
       (skill-runtime-result 'list (plist-get page :items)
                             (length tasks) 'ok (plist-get page :page)))))
 
-(defun agenda-workspace--after-write ()
-  "Refresh agenda and modeline after an Org task mutation."
+(defun agenda-workspace--after-write (&optional id state)
+  "Refresh agenda, runner batch state, and modeline after an Org mutation."
   (skill-org-refresh-agenda)
+  (when (and id state
+             (fboundp 'agenda-workspace-runner--task-state-changed))
+    (agenda-workspace-runner--task-state-changed id state))
   (when (fboundp 'agenda-workspace-runner--refresh-modeline)
     (agenda-workspace-runner--refresh-modeline)))
 
 (defun agenda-workspace--mutate (id fn)
   "Run FN on unique task ID and save the resulting Org buffer.
 
-FN runs with point at the task heading.  Refresh agenda and modeline after
-saving.  Return FN's value."
+FN runs with point at the task heading.  Refresh agenda, batch state, and
+modeline after saving.  Return FN's value."
   (let ((marker (skill-org-id-marker id (agenda-workspace--files))))
     (unwind-protect
         (save-current-buffer
-          (let ((result
-                 (with-current-buffer (marker-buffer marker)
-                   (org-with-wide-buffer
-                    (goto-char marker)
-                    (org-back-to-heading t)
-                    (atomic-change-group
-                      (prog1 (funcall fn)
-                        (skill-org-save)))))))
-            (agenda-workspace--after-write)
+          (let (result state)
+            (with-current-buffer (marker-buffer marker)
+              (org-with-wide-buffer
+               (goto-char marker)
+               (org-back-to-heading t)
+               (atomic-change-group
+                 (setq result (funcall fn)
+                       state (org-get-todo-state))
+                 (skill-org-save))))
+            (agenda-workspace--after-write id state)
             result))
       (set-marker marker nil))))
 
@@ -398,8 +525,8 @@ saving.  Return FN's value."
     (agenda-workspace--task-settled id)
     snapshot))
 
-(defun agenda-workspace--complete (id session text)
-  "Append final result TEXT to LOGBOOK, enter REVIEW and clear flags for task ID."
+(defun agenda-workspace--review-task (id session text)
+  "Add result TEXT, enter REVIEW, and clear flags for WORKING task ID."
   (let ((snapshot
          (agenda-workspace--mutate
           id
@@ -411,6 +538,40 @@ saving.  Return FN's value."
               (agenda-workspace--snapshot))))))
     (agenda-workspace--task-settled id)
     snapshot))
+
+(defun agenda-workspace--complete (id session text)
+  "Append stage result TEXT and advance task ID's workflow or enter REVIEW."
+  (let (next-stage)
+    (let ((snapshot
+           (agenda-workspace--mutate
+            id
+            (lambda ()
+              (let* ((agent (agenda-workspace--working-context id session))
+                     (task (agenda-workspace--snapshot))
+                     (stages (agenda-workspace--task-stages task))
+                     (next (agenda-workspace--next-stage task stages)))
+                (skill-org-add-note text (format "[AI:%s] [result] " agent))
+                (if next
+                    (progn
+                      (org-entry-put nil "AGENT_STAGE" (plist-get next :id))
+                      (org-entry-put nil "AGENT" (plist-get next :agent))
+                      (org-entry-delete nil "AGENT_SESSION")
+                      (skill-org-clear-flagging-note)
+                      (setq next-stage next)
+                      (agenda-workspace--snapshot))
+                  (agenda-workspace--set-todo-state "REVIEW")
+                  (skill-org-clear-flagging-note)
+                  (agenda-workspace--snapshot)))))))
+      (if next-stage
+          (if (fboundp 'agenda-workspace-runner--advance-stage)
+              (agenda-workspace-runner--advance-stage id next-stage)
+            (error "agenda-workspace runner is unavailable for workflow advancement"))
+        (agenda-workspace--task-settled id))
+      snapshot)))
+
+(defun agenda-workspace--finish (id session text)
+  "Append result TEXT, skip remaining workflow stages, and enter REVIEW."
+  (agenda-workspace--review-task id session text))
 
 (defun agenda-workspace--answer (id text)
   "Store human answer TEXT in DECIDING task ID's flagging note, return to TODO.
@@ -559,8 +720,10 @@ text parse."
               (funcall template "progress" "BASE64_UTF8_PROGRESS_SUMMARY"))
       (concat "Decision or question for the user (temporary flagging note):\n"
               (funcall template "decide" "BASE64_UTF8_QUESTION_FOR_USER"))
-      (concat "Completion (final result kept in LOGBOOK):\n"
-              (funcall template "complete" "BASE64_UTF8_FINAL_RESULT")))
+      (concat "Stage completion (result kept in LOGBOOK; advances the workflow or ends in REVIEW):\n"
+              (funcall template "complete" "BASE64_UTF8_FINAL_RESULT"))
+      (concat "Early finish (skip remaining workflow stages and enter REVIEW):\n"
+              (funcall template "finish" "BASE64_UTF8_EARLY_FINISH_RESULT")))
      "\n\n")))
 
 (defun agenda-workspace--prompt (id session context &optional resuming)
@@ -585,14 +748,31 @@ return only the pending flagging note, or nil when there is nothing to send."
              (ai-notes (seq-filter #'agenda-workspace--ai-note-p notes))
              (worktrees (plist-get context :worktrees))
              (document-only (plist-get context :document-only))
+             (task-snapshot (agenda-workspace--snapshot))
+             (workflow (plist-get task-snapshot :workflow))
+             (stages (agenda-workspace--task-stages task-snapshot))
+             (stage (agenda-workspace--current-stage task-snapshot stages))
+             (next (agenda-workspace--next-stage task-snapshot stages))
+             (stage-role (plist-get stage :role))
+             (stage-edits (plist-get stage :edits))
+             (stage-instructions
+              (pcase stage-role
+                ("analysis"
+                 "Stage role: analysis. Inspect code, notes, and resources read-only; do not modify files. Record findings and a concrete plan with `note`, then call `complete` to hand off, `finish` if no code change is needed, or `decide` if the user must choose.")
+                ("implement"
+                 "Stage role: implement. Use the task description and prior analysis notes, modify only the listed worktrees, run relevant tests when feasible, and call `complete` or `finish` with the result.")
+                ("review"
+                 "Stage role: review. Independently review the worktree changes (inspect git diff/status and run relevant tests if feasible) read-only; do not modify files. Call `complete` only when approved, otherwise call `decide` with concrete findings.")
+                (_
+                 "Follow the task description using the listed resources and worktrees.")))
              (rules
               (concat
                "Execution rules:\n"
                "- Do not edit Org files directly; write all state and records through the Elisp facade below.\n"
                "- Do not commit, push, merge, or reset the source repository.\n"
                "- For code tasks only modify the listed worktrees; never touch the source repository or files outside the task directory. Pure document tasks are read-only.\n"
-               "- End every turn by successfully calling `decide` or `complete` (use `decide` only when you need an answer from the user).\n"
-               "- Keep temporary progress and questions in the flagging note with `progress`/`decide`; use `note` only for durable analysis conclusions in LOGBOOK, and `complete` for the final result.")))
+                "- End every turn by successfully calling `decide`, `complete`, or `finish` (use `decide` only when you need an answer from the user).\n"
+                "- Keep temporary progress and questions in the flagging note with `progress`/`decide`; use `note` only for durable analysis conclusions in LOGBOOK, `complete` for the stage result, and `finish` to skip remaining workflow stages.")))
         (string-join
          (delq nil
                (list
@@ -602,7 +782,18 @@ return only the pending flagging note, or nil when there is nothing to send."
               (when tags (format "Tags: %s" (string-join tags ", ")))
               (when scheduled (format "Scheduled: %s" scheduled))
               (when deadline (format "Deadline: %s" deadline))
-              (format "Task directory (DIR): %s" dir)
+               (format "Task directory (DIR): %s" dir)
+              (when (and workflow (stringp workflow)
+                         (not (string-empty-p (string-trim workflow))))
+                (format "Workflow: %s" (string-trim workflow)))
+              (format "Current stage: %s (role: %s, agent: %s, edits: %s)"
+                      (plist-get stage :id) stage-role
+                      (or (plist-get task-snapshot :agent)
+                          agenda-workspace-default-agent)
+                      (if stage-edits "allowed" "read-only"))
+              (format "Next stage: %s"
+                      (if next (plist-get next :id) "none (complete/finish ends in REVIEW)"))
+              stage-instructions
               (if worktrees
                   (concat "Repositories and worktrees:\n"
                           (mapconcat
@@ -707,6 +898,18 @@ Use :operation `describe' to request operation schemas when needed."
             (plist-get request :id) (plist-get request :session)
             (plist-get request :text))
            1 nil nil (list :mutated t)))
+         ('finish
+          (skill-runtime-result
+           operation
+           (agenda-workspace--finish
+            (plist-get request :id) (plist-get request :session)
+            (plist-get request :text))
+           1 nil nil (list :mutated t)))
+         ('dispatch
+          (let* ((outcomes (agenda-workspace--dispatch-tag
+                            (plist-get request :tag))))
+            (skill-runtime-result
+             operation outcomes (length outcomes) nil nil (list :mutated t))))
          ('answer
           (skill-runtime-result
            operation

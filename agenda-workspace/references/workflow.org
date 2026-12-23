@@ -1,18 +1,24 @@
 #+title: Agenda Workspace
 
 * 入口
-用户自己维护 =org-agenda-files= 中的任务；在 =org-agenda= 中把光标放在 TODO 条目上按
-=W= 启动或恢复对应 agent-shell 会话。聊天 agent 只通过 Elisp facade 查询状态或 schema，
-不读取 Org 文件派发任务，也不调用外部命令。
+用户自己维护 =org-agenda-files= 中的任务。两种触发方式：
 
-runner 通过 =init-llm.el= 的可选技能延迟加载机制，在首次进入 Org、加载 Agenda 或
-Agent Shell 时加载；启动时不提前加载 Org、Agent Shell 或 facade。
+- 在 =org-agenda= 中把光标放在 TODO 条目上按 =W= 启动或恢复该任务；
+- 在聊天中明确要求处理某个 tag 时，由 agent 调用 facade 的 =dispatch= 操作
+  （=:tag "BUG" :authorization explicit=），由 Elisp 扫描 TODO 条目并按 tag 派发。
+
+=init-llm.el= 在 Org 加载后引入可选 runner 并注册 mode line。
+=init-org.el= 配置 Org 和 Agenda 的快捷键、捕获模板与状态钩子。没有安装技能时仍可正常使用 Org。
 
 * 任务条目
 - 标题示例：=** TODO [#A] 3856: 解决多屏缩放问题 :BUG:=。
 - 标签：恰好一个 =:BUG:= 或 =:TASK:=。
-- 属性：=:ID:=（缺失时生成）、=:DIR:=（本地目录，必需）、=:AGENT:=（可选，默认
-  可用时为 =omp=）、=:AGENT_SESSION:=、=THEFLAGGINGNOTE:=。
+- 属性：
+  - =:ID:=（缺失时生成）、=:DIR:=（本地目录，必需）
+  - =:AGENT:=（可选，默认 =omp=）
+  - =:WORKFLOW:=（可选，命名多阶段模板：=analyze=、=plan=、=verify=）
+  - =:AGENT_SESSION:=、=:AGENT_STAGE:=（运行时写入）
+  - =:THEFLAGGINGNOTE:=（Org 内置 flagging note）
 - 状态：=TODO= → =WORKING= → =DECIDING= / =REVIEW= → =DONE= 或 =CANCELLED=。
 - =org-todo-keywords= 必须包含 =WORKING=、=DECIDING=、=REVIEW=，例如：
   #+begin_src emacs-lisp
@@ -21,46 +27,79 @@ Agent Shell 时加载；启动时不提前加载 Org、Agent Shell 或 facade。
                     "|" "DONE(d)" "CANCELLED(c@/!)")))
   #+end_src
 
+* 多 Agent 工作流
+未指定 =AGENT= 和 =WORKFLOW= 的新任务按 =omp= → =codex= → =antigravity= 顺序预检。
+只在预检失败时尝试下一项。显式指定的 agent、工作流阶段与已绑定的会话保持原选择。
+全部不可用或启动失败时进入 =DECIDING=。
+
+| =:WORKFLOW:= | 阶段顺序 | 说明 |
+|----------------+----------+------|
+| 省略 | 单阶段 =:AGENT:=（默认 =omp=） | 按优先级预检 |
+| =analyze= | =codex= | 单次只读分析/架构/故障分析，最后进 =REVIEW= |
+| =plan= | =codex= → =omp= | 单次 codex 分析 → omp 实施 → =REVIEW=，不自动审核 |
+| =verify= | =omp= → =codex= | 单次 codex 独立审核，不含 codex 分析 |
+| 自定义 | =agenda-workspace-workflows= | 例如需要两次 codex 时自行定义 |
+
+规则：
+- 阶段共享同一个任务 worktree；阶段期间状态保持 =WORKING=，阶段结束通过
+  =complete= 推进下一阶段，最后阶段才进入 =REVIEW=。
+- =:AGENT_STAGE:= 记录当前阶段；=DECIDING= 回答后回 =TODO=，再次触发恢复到当前阶段。
+- codex 阶段同一时间只运行一个，其余任务排队等待槽位；排队任务不占用运行中会话。
+- codex 分析认为无需改代码时可调用 =finish= 直接进入 =REVIEW=，跳过后面的阶段。
+- 审核使用新的 codex 会话，只读查看 worktree diff/测试；需要修改时通过 =decide= 进入
+  =DECIDING=，不自动循环。
+- LOGBOOK 中 AI 记录使用 =[AI:<agent>] [analysis]=、=[result]= 前缀，保留链接与多行；
+  下一阶段的 prompt 自动带上人工分析（无 =[AI:]= 标记）和之前的 AI 记录。
+
+* codex 接入
+- agent-shell 使用 =agent-shell-openai-make-codex-config=；需要安装
+  =@agentclientprotocol/codex-acp= 并保证 `codex login status` 已登录。
+- 普通实施沿用个人 agent-shell 授权设置。只读阶段与纯文档任务拒绝 ACP 文件写入，
+  只允许读取和搜索类权限请求沿用原设置。Codex 须确认 =read-only= 模式才发送任务。
+  ACP 拦截无法限制其他 agent 绕开 ACP 直接执行的本地操作。
+- 初始化超时默认 90 秒，失败进入 =DECIDING=。首次准备中断时逐仓库复用合法 worktree，
+  补建缺失项。恢复已有会话或进入后续阶段时，缺失的 worktree 必须人工检查。
+- Agent Shell 配置在 =elisp/init-llm.el= 中维护。
+
 * 快捷键（=org-agenda-mode=）
 | 键 | 行为 |
 |----+------|
-| =W= | 对当前 TODO 条目启动或恢复 agent-shell |
+| =W= | 对当前 TODO 条目启动或恢复 agent-shell（codex 忙时进入队列） |
 | =C-c C-j= | 打开任务对应的 agent-shell buffer |
 | =C-c C-r= | 回答 DECIDING 任务（多行输入用 =C-q C-j=），追加到 flagging note 并回到 TODO |
-| =K= | 取消当前 WORKING 任务的运行：中断并关闭其 agent-shell buffer，转 DECIDING 并写入取消说明；保留 =AGENT_SESSION= 供后续恢复 |
+| =K= | 取消当前 WORKING 任务的运行：中断并关闭 agent-shell buffer，转 DECIDING 并写入取消说明 |
 
-可以逐个对多个 TODO 条目按 =W=：每个任务有独立的 runtime、agent-shell session 与
-worktree；mode line 显示当前活跃 runtime 数量，任务进入 =DECIDING= / =REVIEW= 后从
-活跃 runtime 移除。
+* Mode line
+- 通过 =dispatch= 创建本轮批次时显示 =⚙ done/total=：分母为本轮派发总数，分子为
+  =REVIEW=、=DECIDING=、=DONE=、=CANCELLED= 状态的任务数；全部完成/取消后清除。
+- 没有批次但存在活跃运行时显示 =⚙ N=，不显示明细。
 
 * Facade 操作
 | 操作 | 调用方 | 行为 |
 |------+--------+------|
-| =preflight= | 任何人 | 检查 agenda 文件可读写、各文件有效 TODO 状态（含 =#+TODO:=）与 agent-shell 就绪 |
+| =preflight= | 任何人 | 检查 agenda 文件可读写、有效 TODO 状态与 agent-shell 就绪 |
 | =list= | 聊天 agent | 分页返回任务与 session 状态 |
 | =describe= | 聊天 agent | 返回操作 schema |
+| =dispatch= | 聊天 agent / Emacs 命令 | 按 tag 派发所有 TODO 任务，创建批次进度 |
 | =note= | 任务内 agent | 追加 =[AI:<agent>] [analysis]= LOGBOOK 结论 |
 | =progress= | 任务内 agent | 更新 flagging note 临时进度 |
 | =decide= | 任务内 agent | 写问题到 flagging note 并转 DECIDING |
-| =complete= | 任务内 agent | 追加 =[AI:<agent>] [result]= 结论并转 REVIEW |
+| =complete= | 任务内 agent | 追加结果 note；推进下一阶段或进入 REVIEW |
+| =finish= | 任务内 agent | 追加结果 note，跳过剩余阶段直接进入 REVIEW |
 | =answer= | 用户 | 把回答追加到 flagging note 并回到 TODO |
 
 * Elisp 执行的固定约束
 - schema 校验、授权校验、唯一 ID、状态与 =AGENT_SESSION= 校验都在 facade 中完成；
   不合法请求返回结构化 =conflict=，不修改 Org。任务内 agent 的 =note= /=progress= /
-  =decide= /=complete= 必须携带当前 agent-shell session id。
-- 派发先认领为 WORKING，再准备 worktree 并启动会话；有 AGENT_SESSION 时交给
-  agent-shell 恢复。只依赖 agent-shell 事件与状态：新建会话等待 =init-finished=，
-  恢复会话同时等待 =session-restored= 与 =init-finished= 并核对恢复出的 session id，
-  agent-shell 回退到新会话时进入 DECIDING；=error= / =clean-up= 进入 DECIDING。
-  所有异步回调校验任务 ID 与 shell buffer 身份，旧 buffer 的事件不会影响新运行。
-  agent-shell 不产生事件的恢复失败不自动回退，由用户决定处理：对失败任务再次按 =W=
-  会转入 DECIDING，=C-c C-j= 优先显示当前运行的 shell buffer。任务结束或失败时解除
-  该 runtime 的事件订阅。
-- 新建会话的 prompt 由 Elisp 生成（任务内容、LOGBOOK 结论、flagging note、worktree、
-  规则与调用模板）；恢复会话只发送非空的 flagging note。调用模板中的 =:id=、
-  =:session=、=:text= 只在 emacsclient 传输阶段使用 UTF-8 base64，facade 接收并解码后
-  仍按普通字符串写入 Org。
-- =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete= 时进入 DECIDING。
-- LOGBOOK 只写分析结论与结果；临时沟通在 =THEFLAGGINGNOTE=/=FLAGGED= 中，恢复提交后
-  清除。工作树、分支与 LOGBOOK 格式由共享的 =skill-git= / =skill-org= 实现。
+  =decide= /=complete= /=finish= 必须携带当前 agent-shell session id。
+- 派发先认领为 WORKING，再准备 worktree 并启动会话；有 AGENT_SESSION 时恢复。
+  新建会话等待 =init-finished=，Codex 恢复也等初始化完成，其他恢复可用 =session-restored=
+  并核对恢复出的 session id；=error= / =clean-up= 进入 DECIDING。异步回调校验任务 ID
+  与 shell buffer 身份，旧 buffer 事件不会影响新运行。
+- 新建会话的 prompt 由 Elisp 生成（任务内容、阶段角色/权限、LOGBOOK、flagging note、
+  worktree、规则与调用模板）；恢复会话只发送非空的 flagging note。prompt 与 transport
+  使用 UTF-8 base64 占位符，facade 接收解码后按普通字符串写入 Org。
+- =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete=/=finish= 时进入
+  =DECIDING=。
+- LOGBOOK 只写分析结论与结果；临时沟通在 =THEFLAGGINGNOTE=/=FLAGGED= 中。worktree、
+  分支与 LOGBOOK 格式由共享的 =skill-git= / =skill-org= 实现。

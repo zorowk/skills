@@ -1,8 +1,8 @@
 ;;; agenda-workspace-runner.el --- Dispatch, agent-shell lifecycle, agenda UI -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; Runtime half of agenda-workspace.  Loaded at Emacs init without loading
-;; Org or agent-shell; facade and dependencies are loaded lazily on demand.
+;; Runtime half of agenda-workspace.  Loaded after Org, without starting
+;; agent-shell; facade and dependencies are loaded lazily on demand.
 ;; Runtime state in this file is transient; Org properties are authoritative.
 
 ;;; Code:
@@ -11,6 +11,13 @@
 (require 'seq)
 (require 'subr-x)
 (require 'map)
+(require 'org)
+(declare-function acp-send-response "acp" t)
+(declare-function acp-make-error "acp" t)
+(declare-function acp-make-fs-write-text-file-response "acp" t)
+(declare-function acp-make-session-request-permission-response "acp" t)
+(declare-function agent-shell--state "agent-shell" ())
+(declare-function agent-shell-config-options "agent-shell" t)
 
 (defconst agenda-workspace-runner--directory
   (file-name-directory
@@ -18,8 +25,14 @@
        (locate-library "agenda-workspace-runner")))
   "Directory containing the agenda-workspace runner and facade.")
 
-(defvar org-agenda-mode-map)
 (defvar agent-shell-prefer-viewport-interaction)
+(defvar agenda-workspace-default-agent)
+(defvar agent-shell-omp-acp-command)
+(defvar agent-shell-antigravity-acp-command)
+(defvar-local agenda-workspace-runner--read-only nil)
+(defvar agenda-workspace-runner-startup-timeout 90
+  "Seconds to wait for a new or restored ACP session.")
+(declare-function org-agenda-get-any-marker "org-agenda" ())
 
 (declare-function agenda-workspace-run "agenda-workspace" (request))
 (declare-function agenda-workspace--prompt-for-task "agenda-workspace"
@@ -36,9 +49,17 @@
 (declare-function agenda-workspace--ensure-id "agenda-workspace" ())
 (declare-function agenda-workspace--unique-id-at-point "agenda-workspace" ())
 (declare-function agenda-workspace--claim-task "agenda-workspace"
-                  (id agent mode))
+                  (id agent mode &optional stage))
 (declare-function agenda-workspace--mark-deciding-at-point "agenda-workspace"
                   (reason))
+(declare-function agenda-workspace--task-stages "agenda-workspace" (task))
+(declare-function agenda-workspace--current-stage "agenda-workspace"
+                  (task stages))
+(declare-function agenda-workspace--next-stage "agenda-workspace"
+                  (task stages))
+(declare-function agenda-workspace--task-by-id "agenda-workspace" (id))
+(declare-function agenda-workspace--files "agenda-workspace" ())
+(declare-function skill-org-id-marker "skill-org" (id files))
 (declare-function skill-git-source-repositories "skill-git" (directory))
 (declare-function skill-git-fetch-origin "skill-git" (root &optional remote))
 (declare-function skill-git-default-branch "skill-git" (root &optional remote))
@@ -55,7 +76,7 @@
 (declare-function agent-shell-status "agent-shell" (&key shell-buffer))
 (declare-function agent-shell-initialized-p "agent-shell" (&key shell-buffer))
 (declare-function agent-shell-insert "agent-shell"
-                  (&key text submit no-focus shell-buffer))
+                  t)
 (declare-function agent-shell--resolve-config-designator "agent-shell"
                   (designator))
 (declare-function agent-shell-unsubscribe "agent-shell" (&key subscription))
@@ -73,15 +94,26 @@
     agent-shell-buffers
     agent-shell-status
     agent-shell-initialized-p
+    agent-shell-config-options
+    agent-shell--state
+    acp-send-response
+    acp-make-error
+    acp-make-fs-write-text-file-response
+    acp-make-session-request-permission-response
     agent-shell-interrupt)
   "agent-shell functions required by the runner adapter.")
 
 (defvar agenda-workspace-runner--tasks (make-hash-table :test #'equal)
   "Map task IDs to transient runtime plists.")
 
-(defconst agenda-workspace-runner--mode-line-form
-  '(:eval (agenda-workspace-runner-mode-line))
-  "Mode line construct showing active agenda-workspace runtimes.")
+(defvar agenda-workspace-runner--batch nil
+  "Current tag-dispatch batch plist, or nil when no batch is active.")
+
+(defvar agenda-workspace-runner--codex-queue nil
+  "FIFO queue of tasks waiting for the single codex execution slot.")
+
+(defvar agenda-workspace-runner--draining-codex-queue nil
+  "Non-nil while draining `agenda-workspace-runner--codex-queue'.")
 
 (defun agenda-workspace-runner--load ()
   "Load and validate the facade and Git helpers when needed."
@@ -99,6 +131,8 @@
   "Load agent-shell and verify the adapter API is present."
   (unless (require 'agent-shell nil t)
     (error "agent-shell is unavailable"))
+  (unless (boundp 'agent-shell-incoming-request-functions)
+    (error "agent-shell lacks the ACP request hook"))
   (let ((missing (seq-remove #'fboundp
                              agenda-workspace-runner--agent-shell-functions)))
     (when missing
@@ -110,10 +144,23 @@
   (condition-case err
       (progn
         (agenda-workspace-runner--require-agent-shell)
-        (agenda-workspace-runner--resolve-agent-config
-         agenda-workspace-default-agent)
+        (agenda-workspace-runner--preferred-config)
         nil)
     (error (list (error-message-string err)))))
+
+(defun agenda-workspace-runner--ensure-codex-ready ()
+  "Require codex-acp and an authenticated codex CLI."
+  (require 'agent-shell-openai nil t)
+  (let ((command
+         (if (boundp 'agent-shell-openai-codex-acp-command)
+             (car (symbol-value 'agent-shell-openai-codex-acp-command))
+           "codex-acp")))
+    (unless (and (stringp command) (executable-find command))
+      (error "codex-acp is unavailable; install @agentclientprotocol/codex-acp"))
+    (unless (executable-find "codex")
+      (error "codex CLI is unavailable"))
+    (unless (zerop (call-process "codex" nil nil nil "login" "status"))
+      (error "codex is not logged in; run codex login"))))
 
 (defun agenda-workspace-runner--resolve-agent-config (identifier)
   "Return the agent-shell configuration for IDENTIFIER, or signal an error."
@@ -122,8 +169,28 @@
                          name
                        (intern (downcase (string-trim name))))))
     (agenda-workspace-runner--require-agent-shell)
+    (pcase designator
+      ('codex (agenda-workspace-runner--ensure-codex-ready))
+      ((or 'omp 'antigravity)
+       (let ((command (car (if (eq designator 'omp)
+                               agent-shell-omp-acp-command
+                             agent-shell-antigravity-acp-command))))
+         (unless (executable-find command)
+           (error "Agent command unavailable: %s" command))))
+      (_ (error "Unsupported agenda agent: %s" name)))
     (or (agent-shell--resolve-config-designator designator)
         (error "Agent is not configured or unavailable: %s" name))))
+
+(defun agenda-workspace-runner--preferred-config ()
+  "Try configured agents in order only for unassigned single-stage tasks."
+  (let (failures)
+    (or (seq-some
+         (lambda (name)
+           (condition-case err
+               (agenda-workspace-runner--resolve-agent-config name)
+             (error (push (error-message-string err) failures) nil)))
+         (delete-dups (list agenda-workspace-default-agent "omp" "codex" "antigravity")))
+        (error "No available agent: %s" (string-join (nreverse failures) "; ")))))
 
 (defun agenda-workspace-runner--new-shell (config cwd)
   "Start a new background agent-shell with CONFIG in CWD and return its buffer."
@@ -198,12 +265,24 @@ create it inside DIR named <repo>-<suffix>."
          (tags (plist-get task :tags))
          (dir (agenda-workspace-runner--validated-dir (plist-get task :dir)))
          (identity (agenda-workspace-runner--task-identity title id tags))
-         (config (agenda-workspace-runner--resolve-agent-config
-                  (or (plist-get task :agent)
-                      agenda-workspace-default-agent)))
+         (workflow (let ((value (plist-get task :workflow)))
+                     (and (stringp value)
+                          (not (string-empty-p (string-trim value)))
+                          (string-trim value))))
+         (stages (agenda-workspace--task-stages task))
+         (stage (agenda-workspace--current-stage task stages))
+         (next-stage (agenda-workspace--next-stage task stages))
+         (config (if (or workflow (org-string-nw-p (plist-get task :agent))
+                         (org-string-nw-p (plist-get task :session)))
+                     (agenda-workspace-runner--resolve-agent-config
+                      (plist-get stage :agent))
+                   (agenda-workspace-runner--preferred-config)))
          (actual-agent (symbol-name (map-elt config :identifier))))
     (list :id id :title title :tags tags :dir dir
           :agent actual-agent :config config
+          :workflow workflow :stages stages :stage stage
+          :stage-id (plist-get stage :id)
+          :next-stage next-stage
           :branch (plist-get identity :branch)
           :suffix (plist-get identity :suffix)
           :tag (plist-get identity :tag))))
@@ -216,13 +295,17 @@ create it inside DIR named <repo>-<suffix>."
          (session (plist-get task :session)))
     (unless (agenda-workspace--unique-id-at-point)
       (error "Org ID is not unique: %s" id))
-    (let ((descriptor (agenda-workspace-runner--task-descriptor task))
-          (mode (if (and (stringp session)
-                         (not (string-empty-p session)))
-                    'resume
-                  'new)))
+    (let* ((descriptor (agenda-workspace-runner--task-descriptor task))
+           (mode (if (and (stringp session)
+                          (not (string-empty-p session)))
+                     'resume
+                   'new))
+           ;; A failed first preparation also records AGENT_STAGE.
+           (reuse-worktrees (not (eq (plist-get descriptor :stage)
+                                     (car (plist-get descriptor :stages))))))
       (append descriptor
               (list :mode mode
+                    :reuse-worktrees reuse-worktrees
                     :session (and (stringp session)
                                   (not (string-empty-p session))
                                   session))))))
@@ -230,14 +313,20 @@ create it inside DIR named <repo>-<suffix>."
 (defun agenda-workspace-runner--claim-task (info)
   "Claim task INFO into WORKING before slow work."
   (agenda-workspace--claim-task
-   (plist-get info :id) (plist-get info :agent) (plist-get info :mode))
-  (puthash (plist-get info :id)
-           (list :id (plist-get info :id)
-                 :phase 'preparing :buffer nil
-                 :info info :context nil :subscriptions nil)
-           agenda-workspace-runner--tasks)
-  (agenda-workspace-runner--refresh-modeline)
+   (plist-get info :id) (plist-get info :agent) (plist-get info :mode)
+   (and (plist-get info :workflow) (plist-get info :stage-id)))
   info)
+
+(defun agenda-workspace-runner--prepare-runtime (info)
+  "Register INFO before Git operations and attach the prepared context."
+  (let* ((id (plist-get info :id))
+         (runtime (list :id id :phase 'preparing :info info :context nil)))
+    (puthash id runtime agenda-workspace-runner--tasks)
+    (agenda-workspace-runner--refresh-modeline)
+    (let ((context (agenda-workspace-runner--prepare-worktrees info)))
+      (unless (eq runtime (gethash id agenda-workspace-runner--tasks))
+        (error "Task changed during workspace preparation"))
+      (plist-put runtime :context context))))
 
 (defun agenda-workspace-runner--worktree-specs (dir suffix)
   "Return repository and worktree path specs for DIR with branch SUFFIX."
@@ -249,28 +338,13 @@ create it inside DIR named <repo>-<suffix>."
                     dir repo suffix))))
    (skill-git-source-repositories dir)))
 
-(defun agenda-workspace-runner--worktree-cwd (dir branch suffix)
-  "Return the validated task cwd for DIR, BRANCH, and SUFFIX."
-  (let ((specs (agenda-workspace-runner--worktree-specs dir suffix)))
-    (if (null specs)
-        dir
-      (let ((paths
-             (mapcar
-              (lambda (spec)
-                (let ((repo (plist-get spec :repository))
-                      (path (plist-get spec :path)))
-                  (unless (skill-git-worktree-valid-p repo path branch)
-                    (error "Task worktree is not available: %s" path))
-                  path))
-              specs)))
-        (if (= (length paths) 1) (car paths) dir)))))
-
 (defun agenda-workspace-runner--prepare-worktrees (info)
   "Prepare worktrees for INFO and return context plist."
   (let* ((dir (plist-get info :dir))
          (branch (plist-get info :branch))
          (suffix (plist-get info :suffix))
-         (reuse (eq (plist-get info :mode) 'resume))
+         (reuse (or (eq (plist-get info :mode) 'resume)
+                    (plist-get info :reuse-worktrees)))
          (specs (agenda-workspace-runner--worktree-specs dir suffix)))
     (if (null specs)
         (list :repositories nil :worktrees nil
@@ -279,7 +353,7 @@ create it inside DIR named <repo>-<suffix>."
         (dolist (spec specs)
           (let ((repo (plist-get spec :repository))
                 (path (plist-get spec :path)))
-            (if reuse
+            (if (or reuse (file-exists-p path) (file-symlink-p path))
                 (progn
                   (unless (skill-git-worktree-valid-p repo path branch)
                     (error "Existing path is not a valid worktree for this task: %s"
@@ -310,8 +384,103 @@ create it inside DIR named <repo>-<suffix>."
                        (plist-get (car worktrees) :worktree)
                      dir))))))
 
+(defun agenda-workspace-runner--codex-agent-p (value)
+  "Return non-nil when VALUE names the codex agent."
+  (and (stringp value)
+       (string= (downcase (string-trim value)) "codex")))
+
+(defun agenda-workspace-runner--runtime-agent (runtime)
+  "Return the agent identifier recorded for RUNTIME."
+  (or (plist-get (plist-get runtime :info) :agent)
+      (plist-get (plist-get (plist-get runtime :info) :stage) :agent)))
+
+(defun agenda-workspace-runner--codex-busy-p (&optional except-id)
+  "Return non-nil if an active runtime other than EXCEPT-ID uses codex."
+  (let (busy)
+    (maphash
+     (lambda (id runtime)
+       (when (and (not (equal id except-id))
+                  (not (eq (plist-get runtime :phase) 'queued))
+                  (agenda-workspace-runner--codex-agent-p
+                   (agenda-workspace-runner--runtime-agent runtime)))
+         (setq busy t)))
+     agenda-workspace-runner--tasks)
+    busy))
+
+(defun agenda-workspace-runner--codex-queue-add (id kind)
+  "Queue task ID for KIND (`initial' or `stage') waiting on codex."
+  (unless (seq-some (lambda (entry)
+                      (and (equal (plist-get entry :id) id)
+                           (eq (plist-get entry :kind) kind)))
+                    agenda-workspace-runner--codex-queue)
+    (setq agenda-workspace-runner--codex-queue
+          (append agenda-workspace-runner--codex-queue
+                  (list (list :id id :kind kind))))))
+
+(defun agenda-workspace-runner--set-batch (ids)
+  "Set the active dispatch batch to task IDs IDS and refresh progress."
+  (if (null ids)
+      (setq agenda-workspace-runner--batch nil)
+    (let ((states (make-hash-table :test #'equal)))
+      (dolist (id ids)
+        (puthash id "TODO" states))
+      (setq agenda-workspace-runner--batch
+            (list :ids (copy-sequence ids) :states states))))
+  (agenda-workspace-runner--refresh-modeline))
+
+(defun agenda-workspace-runner--batch-set-state (id state)
+  "Record task ID's STATE in the current batch, clearing finished batches."
+  (when (and agenda-workspace-runner--batch id (stringp state))
+    (let* ((batch agenda-workspace-runner--batch)
+           (ids (plist-get batch :ids))
+           (states (plist-get batch :states)))
+      (when (member id ids)
+        (puthash id state states)
+        (when (cl-every
+               (lambda (item)
+                 (member (gethash item states) '("DONE" "CANCELLED")))
+               ids)
+          (setq agenda-workspace-runner--batch nil))
+        (agenda-workspace-runner--refresh-modeline)))))
+
+(defun agenda-workspace-runner--task-state-changed (id state)
+  "Update batch progress after task ID changes to STATE."
+  (if (and agenda-workspace-runner--batch id state)
+      (agenda-workspace-runner--batch-set-state id state)
+    (when (and agenda-workspace-runner--batch
+               (member id (plist-get agenda-workspace-runner--batch :ids)))
+      (agenda-workspace-runner--refresh-modeline))))
+
+(defun agenda-workspace-runner--record-outcome (outcome)
+  "Record dispatch OUTCOME in the active batch and refresh the mode line."
+  (when (and agenda-workspace-runner--batch (plist-get outcome :id))
+    (let ((state (pcase (plist-get outcome :status)
+                   ('started "WORKING")
+                   ('deciding "DECIDING")
+                   ('queued "TODO")
+                   (_ nil))))
+      (when state
+        (agenda-workspace-runner--batch-set-state
+         (plist-get outcome :id) state))))
+  (agenda-workspace-runner--refresh-modeline))
+
+(defun agenda-workspace-runner--release-codex-slot ()
+  "Drain queued codex work when no active runtime is using codex."
+  (when (and agenda-workspace-runner--codex-queue
+             (not (agenda-workspace-runner--codex-busy-p)))
+    (agenda-workspace-runner--drain-codex-queue)))
+
+(defun agenda-workspace-runner--launch-stage-runtime (id)
+  "Launch the prepared next workflow stage for task ID."
+  (when (gethash id agenda-workspace-runner--tasks)
+    (let ((launch (agenda-workspace-runner--launch id)))
+      (agenda-workspace-runner--record-outcome
+       (list :id id :status (plist-get launch :status)
+             :reason (plist-get launch :reason)))
+      (agenda-workspace-runner--release-codex-slot))))
+
 (defun agenda-workspace-runner--finalize-submit (runtime buffer session-id)
-  "Build prompt, submit it in BUFFER, then record the session and consume the flag note."
+  "Submit the RUNTIME prompt in BUFFER and record SESSION-ID."
   (let* ((id (plist-get runtime :id))
          (info (plist-get runtime :info))
          (context (plist-get runtime :context))
@@ -324,6 +493,8 @@ create it inside DIR named <repo>-<suffix>."
                  :shell-buffer buffer :text prompt :submit t :no-focus t)
           (error "agent-shell did not accept the task prompt"))))
     (agenda-workspace--submit-session id session-id)
+    (message "Task %s: %s" id (if (org-string-nw-p prompt)
+                                   "prompt submitted" "session restored"))
     prompt))
 
 (defun agenda-workspace-runner--live-runtime (id &optional buffer)
@@ -340,6 +511,7 @@ create it inside DIR named <repo>-<suffix>."
     (when (and runtime
                (memq (plist-get runtime :phase) '(starting restoring))
                (buffer-live-p buffer))
+      (agenda-workspace-runner--cancel-timeout runtime)
       (puthash id (plist-put runtime :phase 'submitting)
                agenda-workspace-runner--tasks)
       (condition-case err
@@ -354,6 +526,7 @@ create it inside DIR named <repo>-<suffix>."
                          (not (equal session-id (plist-get info :session))))
                 (error "agent-shell did not restore session %s (got %s)"
                        (plist-get info :session) session-id))
+              (agenda-workspace-runner--check-mode buffer info (plist-get runtime :context))
               (agenda-workspace-runner--finalize-submit
                runtime buffer session-id))
             (let ((runtime (agenda-workspace-runner--live-runtime id buffer)))
@@ -370,6 +543,7 @@ create it inside DIR named <repo>-<suffix>."
 
 (defun agenda-workspace-runner--unsubscribe-runtime (runtime)
   "Unsubscribe agent-shell event tokens recorded in RUNTIME."
+  (agenda-workspace-runner--cancel-timeout runtime)
   (when (and runtime (fboundp 'agent-shell-unsubscribe))
     (let ((buffer (plist-get runtime :buffer))
           (tokens (plist-get runtime :subscriptions)))
@@ -387,7 +561,8 @@ When BUFFER is non-nil, only handle the runtime owned by BUFFER."
     (agenda-workspace-runner--unsubscribe-runtime runtime)
     (remhash id agenda-workspace-runner--tasks)
     (agenda-workspace--fail-task id reason)
-    (agenda-workspace-runner--refresh-modeline)))
+    (agenda-workspace-runner--refresh-modeline)
+    (agenda-workspace-runner--release-codex-slot)))
 
 (defun agenda-workspace-runner--on-turn-complete (id buffer)
   "Enter DECIDING when a turn ends without decide or complete in BUFFER."
@@ -408,8 +583,10 @@ When BUFFER is non-nil, only handle the runtime owned by BUFFER."
 
 Resumed shells may emit `session-restored' on success or only
 `init-finished' when agent-shell falls back to a new session; listen to
-both and verify the restored session id in `--on-ready'."
-  (let ((ready-events (if (eq (plist-get info :mode) 'resume)
+both for non-Codex agents.  Codex waits for mode setup at init-finished.
+Verify the restored session id in `--on-ready'."
+  (let ((ready-events (if (and (eq (plist-get info :mode) 'resume)
+                               (not (equal (plist-get info :agent) "codex")))
                           '(session-restored init-finished)
                         '(init-finished)))
         subscriptions)
@@ -437,24 +614,100 @@ both and verify the restored session id in `--on-ready'."
           subscriptions)
     (nreverse subscriptions)))
 
+(defun agenda-workspace-runner--cancel-timeout (runtime)
+  "Cancel the startup timer owned by RUNTIME."
+  (when-let* ((timer (plist-get runtime :timer)))
+    (cancel-timer timer)))
+
+(defun agenda-workspace-runner--startup-expired (id buffer)
+  "Fail only the still-pending launch for ID in BUFFER."
+  (when-let* ((runtime (agenda-workspace-runner--live-runtime id buffer))
+              ((memq (plist-get runtime :phase) '(starting restoring))))
+    (agenda-workspace-runner--fail-runtime id "Agent initialization timed out" buffer)
+    (agenda-workspace-runner--stop-shell buffer)))
+
+(defun agenda-workspace-runner--guard-request (args)
+  "Decline ACP writes and non-read permission requests for protected shells."
+  (let ((buffer (map-nested-elt args '(:state :buffer))))
+    (when (and (buffer-live-p buffer)
+               (buffer-local-value 'agenda-workspace-runner--read-only buffer))
+      (let* ((request (map-elt args :acp-request))
+             (id (map-elt request 'id))
+             (response
+              (pcase (map-elt request 'method)
+                ("fs/write_text_file"
+                 (acp-make-fs-write-text-file-response
+                  :request-id id :error (acp-make-error
+                                         :code -32603 :message "Read-only agenda task")))
+                ("session/request_permission"
+                 (unless (member (map-nested-elt request '(params toolCall kind))
+                                 '("read" "search"))
+                   (acp-make-session-request-permission-response
+                    :request-id id :cancelled t))))))
+        (when response
+          (acp-send-response :client (map-nested-elt args '(:state :client))
+                             :response response)
+          t)))))
+
+(defun agenda-workspace-runner--read-only-p (info context)
+  "Return whether INFO and CONTEXT prohibit editing."
+  (or (plist-get context :document-only)
+      (not (plist-get (plist-get info :stage) :edits))))
+
+(defun agenda-workspace-runner--shell-config (info context)
+  "Request Codex read-only mode without changing shared config."
+  (let ((config (plist-get info :config)))
+    (if (and (eq (map-elt config :identifier) 'codex)
+             (agenda-workspace-runner--read-only-p info context))
+        (let ((local (copy-alist config)))
+          (setf (alist-get :default-session-mode-id local) (lambda () "read-only"))
+          local)
+      config)))
+
+(defun agenda-workspace-runner--check-mode (buffer info context)
+  "Do not submit to Codex if the adapter refused read-only mode."
+  (when (and (equal (plist-get info :agent) "codex")
+             (agenda-workspace-runner--read-only-p info context))
+    (with-current-buffer buffer
+      (let ((mode (seq-find (lambda (option) (equal (map-elt option :category) "mode"))
+                            (agent-shell-config-options))))
+        (unless (equal "read-only" (or (map-elt mode :current-value)
+                                       (map-nested-elt (agent-shell--state) '(:session :mode-id))))
+          (error "Codex did not confirm read-only mode"))))))
+
+(defun agenda-workspace-runner--protect-shell (buffer info context)
+  "Apply the stage and document permission policy to BUFFER."
+  (when (agenda-workspace-runner--read-only-p info context)
+    (add-hook 'agent-shell-incoming-request-functions
+              #'agenda-workspace-runner--guard-request)
+    (with-current-buffer buffer
+      (setq-local agenda-workspace-runner--read-only t))))
+
 (defun agenda-workspace-runner--launch (id)
   "Launch or resume agent-shell for task ID."
   (let* ((runtime (gethash id agenda-workspace-runner--tasks))
          (info (plist-get runtime :info))
          (context (plist-get runtime :context))
          (mode (plist-get info :mode))
+         (config (agenda-workspace-runner--shell-config info context))
          (cwd (plist-get context :cwd)))
+    (plist-put runtime :phase (if (eq mode 'resume) 'restoring 'starting))
     (condition-case err
         (let* ((buffer
                 (if (eq mode 'resume)
                     (agenda-workspace-runner--resume-shell
-                     (plist-get info :config) cwd (plist-get info :session))
+                     config cwd (plist-get info :session))
                   (agenda-workspace-runner--new-shell
-                   (plist-get info :config) cwd)))
+                   config cwd)))
                (subscriptions nil))
           (unless (buffer-live-p buffer)
             (error "agent-shell did not return a live buffer"))
+          (agenda-workspace-runner--protect-shell buffer info context)
           (when-let* ((runtime (agenda-workspace-runner--live-runtime id)))
+            (setq runtime
+                  (plist-put runtime :timer
+                             (run-at-time agenda-workspace-runner-startup-timeout nil
+                                          #'agenda-workspace-runner--startup-expired id buffer)))
             (puthash id (plist-put runtime :buffer buffer)
                      agenda-workspace-runner--tasks))
           (setq subscriptions (agenda-workspace-runner--subscribe buffer id info))
@@ -465,7 +718,9 @@ both and verify the restored session id in `--on-ready'."
                      (ignore-errors
                        (agent-shell-initialized-p :shell-buffer buffer)))
             (agenda-workspace-runner--on-ready id buffer))
-          (list :status 'started :reason nil))
+          (if (agenda-workspace-runner--live-runtime id buffer)
+              (list :status 'started :reason nil)
+            (list :status 'deciding :reason "Agent initialization failed")))
       (error
        (let ((reason (format "Failed to start agent-shell: %s"
                              (error-message-string err))))
@@ -473,7 +728,7 @@ both and verify the restored session id in `--on-ready'."
          (list :status 'deciding :reason reason))))))
 
 (defun agenda-workspace-runner--dispatch-one (marker)
-  "Dispatch the TODO task at MARKER."
+  "Dispatch the TODO task at MARKER, queueing when codex is busy."
   (with-current-buffer (marker-buffer marker)
     (save-excursion
       (goto-char marker)
@@ -481,43 +736,162 @@ both and verify the restored session id in `--on-ready'."
       (let ((title (org-get-heading t t t t)))
         (condition-case err
             (let ((info (agenda-workspace-runner--prepare-task)))
-              (goto-char marker)
-              (org-back-to-heading t)
-              (let ((info (agenda-workspace-runner--claim-task info)))
-                (condition-case err2
-                    (let ((context
-                           (agenda-workspace-runner--prepare-worktrees info)))
-                      (let ((runtime (gethash (plist-get info :id)
-                                              agenda-workspace-runner--tasks)))
-                        (puthash (plist-get info :id)
-                                 (plist-put
-                                  (plist-put runtime :context context)
-                                  :phase
-                                  (if (eq (plist-get info :mode) 'resume)
-                                      'restoring
-                                    'starting))
-                                 agenda-workspace-runner--tasks))
-                      (let ((launch
-                             (agenda-workspace-runner--launch
-                              (plist-get info :id))))
-                        (list :id (plist-get info :id) :title title
-                              :status (plist-get launch :status)
-                              :reason (plist-get launch :reason))))
-                  (error
-                   (let ((reason (format "Failed to prepare the environment: %s"
-                                         (error-message-string err2))))
-                     (agenda-workspace-runner--fail-runtime
-                      (plist-get info :id) reason)
-                     (list :id (plist-get info :id) :title title
-                           :status 'deciding :reason reason))))))
+              (if (and (agenda-workspace-runner--codex-agent-p
+                        (plist-get info :agent))
+                       (agenda-workspace-runner--codex-busy-p))
+                  (progn
+                    (agenda-workspace-runner--codex-queue-add
+                     (plist-get info :id) 'initial)
+                    (list :id (plist-get info :id) :title title
+                          :status 'queued
+                          :reason "Waiting for the codex execution slot"))
+                (goto-char marker)
+                (org-back-to-heading t)
+                (let ((info (agenda-workspace-runner--claim-task info)))
+                  (condition-case err2
+                      (progn
+                        (agenda-workspace-runner--prepare-runtime info)
+                        (append (list :id (plist-get info :id) :title title)
+                                (agenda-workspace-runner--launch (plist-get info :id))))
+                    (error
+                     (let ((reason (format "Failed to prepare the environment: %s"
+                                           (error-message-string err2))))
+                       (agenda-workspace-runner--fail-runtime
+                        (plist-get info :id) reason)
+                       (list :id (plist-get info :id) :title title
+                             :status 'deciding :reason reason)))))))
           (error
-             (let ((reason (error-message-string err))
-                   (safe-id (agenda-workspace--unique-id-at-point)))
-               (goto-char marker)
-               (org-back-to-heading t)
-               (agenda-workspace--mark-deciding-at-point reason)
+           (let ((reason (error-message-string err))
+                 (safe-id (agenda-workspace--unique-id-at-point)))
+             (goto-char marker)
+             (org-back-to-heading t)
+             (agenda-workspace--mark-deciding-at-point reason)
              (list :id safe-id :title title
                    :status 'deciding :reason reason))))))))
+
+(defun agenda-workspace-runner--advance-stage (id next-stage)
+  "Start NEXT-STAGE of task ID's workflow after a stage completion."
+  (when-let* ((old-runtime (gethash id agenda-workspace-runner--tasks)))
+    (agenda-workspace-runner--unsubscribe-runtime old-runtime)
+    (remhash id agenda-workspace-runner--tasks))
+  (condition-case err
+      (let* ((task (agenda-workspace--task-by-id id))
+             (state (plist-get task :todo)))
+        (unless (equal state "WORKING")
+          (error "Task %s is %s, not WORKING" id (or state "unmanaged")))
+        (let* ((descriptor (agenda-workspace-runner--task-descriptor task))
+               (info (append descriptor
+                             (list :mode 'new :session nil
+                                   :reuse-worktrees t))))
+          (unless (equal (plist-get info :stage-id)
+                         (plist-get next-stage :id))
+            (error "Task %s stage is %s, expected %s"
+                   id (plist-get info :stage-id) (plist-get next-stage :id)))
+          (agenda-workspace-runner--prepare-runtime info)
+          (if (and (agenda-workspace-runner--codex-agent-p
+                    (plist-get info :agent))
+                   (agenda-workspace-runner--codex-busy-p id))
+              (progn
+                (when-let* ((runtime (gethash id agenda-workspace-runner--tasks)))
+                  (puthash id (plist-put runtime :phase 'queued)
+                           agenda-workspace-runner--tasks))
+                (agenda-workspace-runner--codex-queue-add id 'stage)
+                (agenda-workspace-runner--refresh-modeline))
+            (agenda-workspace-runner--launch-stage-runtime id))
+          (agenda-workspace-runner--release-codex-slot)
+          info))
+    (error
+     (let ((reason (format "Failed to start the next workflow stage: %s"
+                           (error-message-string err))))
+       (if (gethash id agenda-workspace-runner--tasks)
+           (agenda-workspace-runner--fail-runtime id reason)
+         (agenda-workspace--fail-task id reason))
+       (agenda-workspace-runner--release-codex-slot)
+       (list :id id :status 'deciding :reason reason)))))
+
+(defun agenda-workspace-runner--drain-codex-queue ()
+  "Start queued codex work while the codex slot is free."
+  (unless agenda-workspace-runner--draining-codex-queue
+    (let ((agenda-workspace-runner--draining-codex-queue t))
+      (while (and agenda-workspace-runner--codex-queue
+                  (not (agenda-workspace-runner--codex-busy-p)))
+        (let ((entry (pop agenda-workspace-runner--codex-queue)))
+          (condition-case err
+              (pcase (plist-get entry :kind)
+                ('initial
+                 (let* ((id (plist-get entry :id))
+                        (marker (ignore-errors
+                                  (skill-org-id-marker
+                                   id (agenda-workspace--files)))))
+                   (when marker
+                     (unwind-protect
+                         (with-current-buffer (marker-buffer marker)
+                           (org-with-wide-buffer
+                            (goto-char marker)
+                            (org-back-to-heading t)
+                            (when (equal (org-get-todo-state) "TODO")
+                              (let ((outcome
+                                     (agenda-workspace-runner--dispatch-one
+                                      marker)))
+                                (agenda-workspace-runner--record-outcome outcome)))))
+                       (set-marker marker nil)))))
+                ('stage
+                 (let* ((id (plist-get entry :id))
+                        (runtime (gethash id agenda-workspace-runner--tasks)))
+                   (when (and runtime (eq (plist-get runtime :phase) 'queued))
+                     (agenda-workspace-runner--launch-stage-runtime id)))))
+            (error
+             (message "agenda-workspace: queued codex task failed: %s"
+                      (error-message-string err)))))))))
+
+(defun agenda-workspace-runner--tag-tasks (tag)
+  "Return (ID . MARKER) entries for TODO tasks tagged TAG."
+  (require 'org)
+  (require 'org-id)
+  (let ((target (downcase tag))
+        entries)
+    (dolist (file (agenda-workspace--files))
+      (when (file-readable-p file)
+        (with-current-buffer (find-file-noselect file)
+          (org-with-wide-buffer
+           (org-map-entries
+            (lambda ()
+              (when (and (equal (org-get-todo-state) "TODO")
+                         (seq-some
+                          (lambda (item)
+                            (string= (downcase item) target))
+                          (org-get-tags nil t)))
+                (let ((id (agenda-workspace--ensure-id)))
+                  (push (cons id (point-marker)) entries))))
+            nil 'file)))))
+    (nreverse entries)))
+
+(defun agenda-workspace-runner-dispatch-tag (tag)
+  "Dispatch every TODO task matching TAG and return outcome plists."
+  (unless (member tag '("TASK" "BUG")) (user-error "Choose TASK or BUG"))
+  (agenda-workspace-runner--load)
+  (let* ((entries (agenda-workspace-runner--tag-tasks tag))
+         (ids (mapcar #'car entries))
+         outcomes)
+    (agenda-workspace-runner--set-batch ids)
+    (dolist (entry entries)
+      (let ((marker (cdr entry)))
+        (unwind-protect
+            (let ((outcome (agenda-workspace-runner--dispatch-one marker)))
+              (agenda-workspace-runner--record-outcome outcome)
+              (push outcome outcomes))
+          (set-marker marker nil))))
+    (agenda-workspace-runner--refresh-modeline)
+    (nreverse outcomes)))
+
+(defun agenda-workspace-runner-sync-state ()
+  "Synchronize batch progress after a manual Org TODO state change."
+  (when (and agenda-workspace-runner--batch
+             (derived-mode-p 'org-mode))
+    (let ((id (org-entry-get nil "ID"))
+          (state (org-get-todo-state)))
+      (when (and (stringp id) (stringp state))
+        (agenda-workspace-runner--task-state-changed id state)))))
 
 (defun agenda-workspace-runner-start-at-point ()
   "Start an agent-shell session for the TODO task at point.
@@ -568,54 +942,60 @@ started shell buffer."
                  (when (and (buffer-live-p shell)
                             (not (get-buffer-window shell)))
                    (ignore-errors (display-buffer shell)))
-                 (message "Started agent-shell for task %s and sent the entry content"
+                 (message "Requested agent-shell for task %s"
                           title)))
               ('deciding
                (message "Task %s entered DECIDING: %s" title
                         (or (plist-get outcome :reason) "needs attention")))
+              ('queued
+               (message "Task %s queued: %s" title
+                        (or (plist-get outcome :reason)
+                            "waiting for codex execution slot")))
               (_ (message "Task %s dispatch finished" title)))
             outcome))
       (set-marker marker nil))))
 
 (defun agenda-workspace-runner--task-settled (id)
-  "Drop runtime state for ID after decide or complete."
+  "Drop runtime state for ID after decide, complete, or finish."
   (when-let* ((runtime (gethash id agenda-workspace-runner--tasks)))
     (agenda-workspace-runner--unsubscribe-runtime runtime)
-    (remhash id agenda-workspace-runner--tasks)
-    (agenda-workspace-runner--refresh-modeline)))
+    (remhash id agenda-workspace-runner--tasks))
+  (agenda-workspace-runner--refresh-modeline)
+  (agenda-workspace-runner--release-codex-slot))
 
 (defun agenda-workspace-runner--refresh-modeline ()
   "Request a mode line refresh after runtime or task state changes."
   (ignore-errors (force-mode-line-update t)))
 
 (defun agenda-workspace-runner-mode-line ()
-  "Return a mode line summary for active task runtimes, or nil."
-  (let (runtimes)
-    (maphash (lambda (_id runtime) (push runtime runtimes))
-             agenda-workspace-runner--tasks)
-    (when runtimes
-      (let ((details
-             (mapconcat
-              #'identity
-              (sort
-               (mapcar
-                (lambda (runtime)
-                  (format "%s %s"
-                          (or (plist-get (plist-get runtime :info) :id)
-                              (plist-get runtime :id))
-                          (plist-get runtime :phase)))
-                runtimes)
-               #'string<)
-              ", ")))
+  "Return compact batch progress or active runtime count, or nil."
+  (if-let* ((batch agenda-workspace-runner--batch)
+            (ids (plist-get batch :ids))
+            (total (length ids))
+            ((> total 0)))
+      (let* ((states (plist-get batch :states))
+             (doneish
+              (cl-count-if
+               (lambda (id)
+                 (member (gethash id states)
+                         '("REVIEW" "DECIDING" "DONE" "CANCELLED")))
+               ids)))
+        (propertize (format " ⚙ %d/%d" doneish total)
+                    'face 'mode-line-emphasis))
+    (let (runtimes)
+      (maphash (lambda (_id runtime)
+                 (unless (eq (plist-get runtime :phase) 'queued)
+                   (push runtime runtimes)))
+               agenda-workspace-runner--tasks)
+      (when runtimes
         (propertize (format " ⚙ %d" (length runtimes))
-                    'face 'mode-line-emphasis
-                    'help-echo (format "agenda-workspace active: %s" details))))))
+                    'face 'mode-line-emphasis)))))
 
 (defun agenda-workspace-runner--marker-at-point ()
   "Return the Org marker for point in an Org or agenda buffer."
   (cond
    ((derived-mode-p 'org-agenda-mode)
-    (or (org-agenda-get-any-marker)
+    (or (when-let* ((marker (org-agenda-get-any-marker))) (copy-marker marker))
         (user-error "The current agenda line has no Org task")))
    ((derived-mode-p 'org-mode)
     (save-excursion
@@ -704,13 +1084,12 @@ started shell buffer."
             (pop-to-buffer buffer)
           (let* ((descriptor
                   (agenda-workspace-runner--task-descriptor task))
-                 (cwd (agenda-workspace-runner--worktree-cwd
-                       (plist-get descriptor :dir)
-                       (plist-get descriptor :branch)
-                       (plist-get descriptor :suffix)))
+                 (context (agenda-workspace-runner--prepare-worktrees
+                           (plist-put descriptor :mode 'resume)))
                  (new-buffer (agenda-workspace-runner--resume-shell
-                              (plist-get descriptor :config)
-                              cwd session)))
+                              (agenda-workspace-runner--shell-config descriptor context)
+                              (plist-get context :cwd) session)))
+            (agenda-workspace-runner--protect-shell new-buffer descriptor context)
             (pop-to-buffer new-buffer)))))))
 
 (defun agenda-workspace-runner-cancel-at-point ()
@@ -742,27 +1121,8 @@ cancellation through `answer'."
         (agenda-workspace-runner--stop-shell buffer))
       (agenda-workspace--cancel-task id "Cancelled by user")
       (agenda-workspace-runner--refresh-modeline)
+      (agenda-workspace-runner--release-codex-slot)
       (message "Cancelled task %s; moved to DECIDING for user input" id))))
-
-(defun agenda-workspace-runner-enable ()
-  "Install the persistent modeline segment and org-agenda bindings."
-  (setq global-mode-string
-        (append (delete agenda-workspace-runner--mode-line-form
-                        (cond
-                         ((null global-mode-string) nil)
-                         ((listp global-mode-string) global-mode-string)
-                         (t (list global-mode-string))))
-                (list agenda-workspace-runner--mode-line-form)))
-  (with-eval-after-load 'org-agenda
-    (define-key org-agenda-mode-map (kbd "W")
-                #'agenda-workspace-runner-start-at-point)
-    (define-key org-agenda-mode-map (kbd "C-c C-j")
-                #'agenda-workspace-runner-open-session)
-    (define-key org-agenda-mode-map (kbd "C-c C-r")
-                #'agenda-workspace-runner-answer-at-point)
-    (define-key org-agenda-mode-map (kbd "K")
-                #'agenda-workspace-runner-cancel-at-point))
-  t)
 
 (provide 'agenda-workspace-runner)
 

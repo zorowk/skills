@@ -31,6 +31,9 @@
            '((sequence "TODO(t)" "WORKING(w)" "DECIDING(x)" "REVIEW(r)" "|"
                        "DONE(d)" "CANCELLED(c@/!)")))
           (agenda-workspace-runner--tasks (make-hash-table :test #'equal))
+          (agenda-workspace-runner--batch nil)
+          (agenda-workspace-runner--codex-queue nil)
+          (agenda-workspace-runner--draining-codex-queue nil)
           (org-todo-keyword-faces nil)
           (inhibit-message t)
           (message-log-max nil))
@@ -92,7 +95,8 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                (lambda (identifier)
                  (if (equal identifier "missing")
                      (error "Agent is not configured or unavailable: missing")
-                   (list (cons :identifier 'omp)))))
+                   (list (cons :identifier
+                               (intern (downcase (or identifier "omp"))))))))
               ((symbol-function 'agenda-workspace-runner--new-shell)
                (lambda (_config cwd)
                  (plist-put ,vars :launched-cwd cwd)
@@ -102,6 +106,8 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                  (plist-put ,vars :launched-cwd cwd)
                  (plist-put ,vars :resumed-session session)
                  (plist-get ,vars :shell-buffer)))
+              ((symbol-function 'agent-shell-config-options)
+               (lambda () '(((:category . "mode") (:current-value . "read-only")))))
               ((symbol-function 'agent-shell-subscribe-to)
                (lambda (&rest args)
                  (plist-put ,vars :subscriptions
@@ -135,6 +141,12 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
          (callback (plist-get args :on-event)))
     (unless callback (error "No subscription for %S" event))
     (funcall callback nil)))
+
+(defun agenda-workspace-tests-fire-all (stubs event)
+  "Fire every subscribed callback in STUBS for EVENT."
+  (dolist (args (reverse (plist-get stubs :subscriptions)))
+    (when (eq (plist-get args :event) event)
+      (funcall (plist-get args :on-event) nil))))
 
 (ert-deftest agenda-workspace-session-protocol-and-logbook ()
   (agenda-workspace-tests-with-file
@@ -603,10 +615,10 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
             (let ((identity
                    (agenda-workspace-runner--task-identity
                     "3856: Task" "task-id" '("BUG"))))
-              (should (equal (agenda-workspace-runner--worktree-cwd
-                              container
-                              (plist-get identity :branch)
-                              (plist-get identity :suffix))
+              (should (equal (plist-get
+                              (agenda-workspace-runner--prepare-worktrees
+                               (append identity (list :dir container :mode 'resume)))
+                              :cwd)
                              (expand-file-name "qt6-wayland-bug-3856"
                                                container))))))
       (delete-directory root t))))
@@ -646,9 +658,8 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
     (should (eq (plist-get description :status) 'ok))
     (let ((operations (plist-get (plist-get description :data) :operations)))
       (dolist (operation '(preflight list describe note progress
-                           decide complete answer))
-        (should (memq operation operations)))
-      (should-not (memq 'dispatch operations)))
+                           decide complete finish dispatch answer))
+        (should (memq operation operations))))
     (should (eq (agenda-workspace-tests-error-code unknown) 'invalid-request))))
 
 (ert-deftest agenda-workspace-workflow-note-decide-answer ()
@@ -1075,14 +1086,380 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
     (should interrupted)
     (should-not (buffer-live-p shell))))
 
-(ert-deftest agenda-workspace-cancel-shortcut-is-bound ()
-  (let ((old (lookup-key org-agenda-mode-map (kbd "K"))))
-    (unwind-protect
-        (let ((global-mode-string nil))
-          (agenda-workspace-runner-enable)
-          (should (eq (lookup-key org-agenda-mode-map (kbd "K"))
-                      #'agenda-workspace-runner-cancel-at-point)))
-      (define-key org-agenda-mode-map (kbd "K") old))))
+(ert-deftest agenda-workspace-workflow-stages-advance-and-finish ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Plan workflow :BUG:\n"
+       ":PROPERTIES:\n:ID: task-plan\n:DIR: " dir "\n:WORKFLOW: plan\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (let ((advanced nil))
+        (cl-letf (((symbol-function 'agenda-workspace-runner--advance-stage)
+                   (lambda (id next)
+                     (setq advanced (list id (plist-get next :id))))))
+          (let ((outcome (agenda-workspace-tests-start-at-point file)))
+            (should (eq (plist-get outcome :status) 'started)))
+          (agenda-workspace-tests-fire stubs 'init-finished)
+          (let ((prompt (plist-get (car (plist-get stubs :prompts)) :text)))
+            (should (string-match-p "Workflow: plan" prompt))
+            (should (string-match-p "Current stage: analysis" prompt))
+            (should (string-match-p "Stage role: analysis" prompt))
+            (should (string-match-p "BASE64_UTF8_EARLY_FINISH_RESULT" prompt))
+            (should (string-match-p "read-only" prompt)))
+          (with-current-buffer (find-file-noselect file)
+            (org-with-wide-buffer
+             (goto-char (point-min))
+             (re-search-forward "^\\*\\* WORKING ")
+             (should (equal (org-entry-get nil "AGENT") "codex"))
+             (should (equal (org-entry-get nil "AGENT_STAGE") "analysis"))
+             (should (equal (org-entry-get nil "AGENT_SESSION")
+                            "session-123"))))
+          (let ((result
+                 (agenda-workspace-run
+                  '(:operation complete :id "task-plan"
+                    :session "session-123" :text "analysis complete"))))
+            (should (eq (plist-get result :status) 'ok))
+            (should (equal (plist-get (plist-get result :data) :todo)
+                           "WORKING"))
+            (should (equal advanced '("task-plan" "implement"))))
+          (with-current-buffer (find-file-noselect file)
+            (org-with-wide-buffer
+             (goto-char (point-min))
+             (re-search-forward "^\\*\\* WORKING ")
+             (should (equal (org-entry-get nil "AGENT") "omp"))
+             (should (equal (org-entry-get nil "AGENT_STAGE") "implement"))
+             (should-not (org-entry-get nil "AGENT_SESSION"))
+             (should (string-match-p "\\[AI:codex\\] \\[result\\]"
+                                     (buffer-string)))))
+          (with-current-buffer (find-file-noselect file)
+            (org-with-wide-buffer
+             (goto-char (point-min))
+             (re-search-forward "^\\*\\* WORKING ")
+             (org-entry-put nil "AGENT_SESSION" "session-456")))
+          (let ((finished
+                 (agenda-workspace-run
+                  '(:operation finish :id "task-plan"
+                    :session "session-456" :text "no code change needed"))))
+            (should (eq (plist-get finished :status) 'ok))
+            (should (equal (plist-get (plist-get finished :data) :todo)
+                           "REVIEW"))
+            (should (string-match-p "no code change needed"
+                                    (agenda-workspace-tests-file-text file)))))))))
+
+(ert-deftest agenda-workspace-workflow-advance-launches-next-stage ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Plan workflow :BUG:\n"
+       ":PROPERTIES:\n:ID: task-advance\n:DIR: " dir
+       "\n:WORKFLOW: plan\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (agenda-workspace-tests-start-at-point file)
+      (agenda-workspace-tests-fire stubs 'init-finished)
+      (let ((result
+             (agenda-workspace-run
+              '(:operation complete :id "task-advance"
+                :session "session-123" :text "analysis complete"))))
+        (should (eq (plist-get result :status) 'ok)))
+      (should (gethash "task-advance" agenda-workspace-runner--tasks))
+      (with-current-buffer (find-file-noselect file)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward "^\\*\\* WORKING ")
+         (should (equal (org-entry-get nil "AGENT") "omp"))
+         (should (equal (org-entry-get nil "AGENT_STAGE") "implement"))
+         (should-not (org-entry-get nil "AGENT_SESSION"))))
+      (agenda-workspace-tests-fire stubs 'init-finished)
+      (let* ((prompts (plist-get stubs :prompts))
+             (latest (plist-get (car prompts) :text)))
+        (should (>= (length prompts) 2))
+        (should (string-match-p "Current stage: implement" latest))
+        (should (string-match-p "Stage role: implement" latest))
+        (should (string-match-p "analysis complete" latest)))
+      (with-current-buffer (find-file-noselect file)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward "^\\*\\* WORKING ")
+         (should (equal (org-entry-get nil "AGENT_SESSION")
+                        "session-123"))
+         (should (equal (org-entry-get nil "AGENT_STAGE") "implement")))))))
+
+(ert-deftest agenda-workspace-codex-unavailable-enters-deciding ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Codex task :BUG:\n"
+       ":PROPERTIES:\n:ID: task-codex\n:DIR: " dir
+       "\n:WORKFLOW: analyze\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (cl-letf (((symbol-function 'agenda-workspace-runner--resolve-agent-config)
+                 (lambda (identifier)
+                   (if (equal identifier "codex")
+                       (error "codex is not logged in")
+                     (list (cons :identifier 'omp))))))
+        (let ((outcome (agenda-workspace-tests-start-at-point file)))
+          (should (eq (plist-get outcome :status) 'deciding)))
+        (should-not (plist-get stubs :subscriptions))
+        (with-current-buffer (find-file-noselect file)
+          (org-with-wide-buffer
+           (goto-char (point-min))
+           (re-search-forward "^\\*\\* DECIDING ")
+           (should (string-match-p "codex is not logged in"
+                                   (or (org-entry-get nil "THEFLAGGINGNOTE")
+                                       "")))))))))
+
+(ert-deftest agenda-workspace-workflow-unknown-name-becomes-deciding ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: Bad workflow :BUG:\n"
+       ":PROPERTIES:\n:ID: task-bad-workflow\n:DIR: " dir
+       "\n:WORKFLOW: nope\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (let ((outcome (agenda-workspace-tests-start-at-point file)))
+        (should (eq (plist-get outcome :status) 'deciding)))
+      (should-not (plist-get stubs :prompts))
+      (with-current-buffer (find-file-noselect file)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward "^\\*\\* DECIDING ")
+         (should (string-match-p "Unknown WORKFLOW"
+                                 (or (org-entry-get nil "THEFLAGGINGNOTE")
+                                     ""))))))))
+
+(ert-deftest agenda-workspace-dispatch-tag-batches-and-limits-codex ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: First analysis :BUG:\n"
+       ":PROPERTIES:\n:ID: task-a\n:DIR: " dir
+       "\n:WORKFLOW: analyze\n:END:\n"
+       "** TODO 3516: Second analysis :BUG:\n"
+       ":PROPERTIES:\n:ID: task-b\n:DIR: " dir
+       "\n:WORKFLOW: analyze\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (let ((result
+             (agenda-workspace-run
+              '(:operation dispatch :tag "BUG" :authorization explicit))))
+        (should (eq (plist-get result :status) 'ok))
+        (let ((outcomes (plist-get result :data)))
+          (should (= (length outcomes) 2))
+          (should (equal (mapcar (lambda (item) (plist-get item :id))
+                                 outcomes)
+                         '("task-a" "task-b")))
+          (should (equal (mapcar (lambda (item) (plist-get item :status))
+                                 outcomes)
+                         '(started queued)))))
+      (should (= (hash-table-count agenda-workspace-runner--tasks) 1))
+      (should (= (length agenda-workspace-runner--codex-queue) 1))
+      (should (string-match-p
+               "⚙ 0/2" (or (agenda-workspace-runner-mode-line) "")))
+      (agenda-workspace-tests-fire stubs 'init-finished)
+      (with-current-buffer (find-file-noselect file)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward ":ID: task-a")
+         (org-back-to-heading t)
+         (should (equal (org-get-todo-state) "WORKING"))
+         (goto-char (point-min))
+         (re-search-forward ":ID: task-b")
+         (org-back-to-heading t)
+         (should (equal (org-get-todo-state) "TODO"))))
+      (let ((result
+             (agenda-workspace-run
+              '(:operation finish :id "task-a"
+                :session "session-123" :text "analysis A"))))
+        (should (eq (plist-get result :status) 'ok)))
+      (should (= (length agenda-workspace-runner--codex-queue) 0))
+      (should (= (hash-table-count agenda-workspace-runner--tasks) 1))
+      (should (string-match-p
+               "⚙ 1/2" (or (agenda-workspace-runner-mode-line) "")))
+      (agenda-workspace-tests-fire stubs 'init-finished)
+      (with-current-buffer (find-file-noselect file)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward ":ID: task-b")
+         (org-back-to-heading t)
+         (should (equal (org-get-todo-state) "WORKING"))
+         (should (equal (org-entry-get nil "AGENT") "codex"))))
+      (let ((result
+             (agenda-workspace-run
+              '(:operation finish :id "task-b"
+                :session "session-123" :text "analysis B"))))
+        (should (eq (plist-get result :status) 'ok)))
+      (should (string-match-p
+               "⚙ 2/2" (or (agenda-workspace-runner-mode-line) "")))
+      (with-current-buffer (find-file-noselect file)
+        (add-hook 'org-after-todo-state-change-hook #'agenda-workspace-runner-sync-state nil t)
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward ":ID: task-a")
+         (org-back-to-heading t)
+         (org-todo "DONE"))
+        (org-with-wide-buffer
+         (goto-char (point-min))
+         (re-search-forward ":ID: task-b")
+         (org-back-to-heading t)
+         (org-todo "DONE")))
+      (should-not agenda-workspace-runner--batch)
+      (should-not (agenda-workspace-runner-mode-line)))))
+
+(ert-deftest agenda-workspace-verify-workflow-queues-codex-review ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert
+       "* Tasks\n"
+       "** TODO 3856: First verify :BUG:\n"
+       ":PROPERTIES:\n:ID: task-v1\n:DIR: " dir
+       "\n:WORKFLOW: verify\n:END:\n"
+       "** TODO 3516: Second verify :BUG:\n"
+       ":PROPERTIES:\n:ID: task-v2\n:DIR: " dir
+       "\n:WORKFLOW: verify\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (let (buffers)
+        (unwind-protect
+            (progn
+              (cl-letf
+                  (((symbol-function 'agenda-workspace-runner--new-shell)
+                    (lambda (_config _cwd)
+                      (let ((buffer (generate-new-buffer " *aw-verify*")))
+                        (push buffer buffers)
+                        buffer))))
+                (let ((result
+                       (agenda-workspace-run
+                        '(:operation dispatch :tag "BUG"
+                          :authorization explicit))))
+                  (should (eq (plist-get result :status) 'ok))
+                  (should (equal (mapcar (lambda (item)
+                                           (plist-get item :status))
+                                         (plist-get result :data))
+                                 '(started started))))
+                (agenda-workspace-tests-fire-all stubs 'init-finished)
+                (let ((r1 (agenda-workspace-run
+                           '(:operation complete :id "task-v1"
+                             :session "session-123" :text "implemented v1")))
+                      (r2 (agenda-workspace-run
+                           '(:operation complete :id "task-v2"
+                             :session "session-123" :text "implemented v2"))))
+                  (should (eq (plist-get r1 :status) 'ok))
+                  (should (eq (plist-get r2 :status) 'ok)))
+                (should (= (length agenda-workspace-runner--codex-queue) 1))
+                (with-current-buffer (find-file-noselect file)
+                  (org-with-wide-buffer
+                   (goto-char (point-min))
+                   (re-search-forward ":ID: task-v2")
+                   (org-back-to-heading t)
+                   (should (equal (org-get-todo-state) "WORKING"))
+                   (should (equal (org-entry-get nil "AGENT") "codex"))
+                   (should (equal (org-entry-get nil "AGENT_STAGE") "review"))))
+                (agenda-workspace-tests-fire-all stubs 'init-finished)
+                (let ((finish-v1
+                       (agenda-workspace-run
+                        '(:operation finish :id "task-v1"
+                          :session "session-123" :text "approved v1"))))
+                  (should (eq (plist-get finish-v1 :status) 'ok)))
+                (should (= (length agenda-workspace-runner--codex-queue) 0))
+                (agenda-workspace-tests-fire-all stubs 'init-finished)
+                (let ((finish-v2
+                       (agenda-workspace-run
+                        '(:operation finish :id "task-v2"
+                          :session "session-123" :text "approved v2"))))
+                  (should (eq (plist-get finish-v2 :status) 'ok)))
+                (should (string-match-p
+                         "⚙ 2/2" (or (agenda-workspace-runner-mode-line) "")))))
+          (dolist (buffer buffers)
+            (when (buffer-live-p buffer)
+              (kill-buffer buffer))))))))
+
+(ert-deftest agenda-workspace-default-order-and-pinned-agent ()
+  (let ((agenda-workspace-default-agent "omp") tried
+        (task (list :dir temporary-file-directory :title "123: Task"
+                    :id "test" :tags '("TASK"))))
+    (cl-letf (((symbol-function 'agenda-workspace-runner--resolve-agent-config)
+               (lambda (name)
+                 (push name tried)
+                 (unless (equal name "antigravity") (error "Unavailable"))
+                 '((:identifier . antigravity)))))
+      (should (equal (plist-get (agenda-workspace-runner--task-descriptor task) :agent)
+                     "antigravity"))
+      (should (equal (reverse tried) '("omp" "codex" "antigravity")))
+      (setq tried nil)
+      (should-error (agenda-workspace-runner--task-descriptor
+                     (plist-put task :agent "codex")))
+      (should (equal tried '("codex"))))))
+
+(ert-deftest agenda-workspace-retry-partial-first-stage ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert "* TODO 12: Retry :BUG:\n:PROPERTIES:\n:ID: retry\n:DIR: " dir
+              "\n:WORKFLOW: verify\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (let* ((a (expand-file-name "a" dir))
+             (b (expand-file-name "b" dir))
+             (fail t) fetched)
+        (cl-letf (((symbol-function 'skill-git-source-repositories)
+                   (lambda (_) (list a b)))
+                  ((symbol-function 'skill-git-fetch-origin)
+                   (lambda (repo)
+                     (push repo fetched)
+                     (when (and fail (equal repo b)) (error "Offline"))))
+                  ((symbol-function 'skill-git-default-branch) (lambda (_) "main"))
+                  ((symbol-function 'skill-git-worktree-valid-p)
+                   (lambda (repo path _) (and (equal repo a) (file-directory-p path))))
+                  ((symbol-function 'skill-git-worktree-ensure)
+                   (lambda (_ path &rest _) (make-directory path) (list :path path))))
+          (should (eq (plist-get (agenda-workspace-tests-start-at-point file "^\\* TODO") :status)
+                      'deciding))
+          (setq fail nil)
+          (agenda-workspace--answer "retry" "Fixed network")
+          (should (eq (plist-get (agenda-workspace-tests-start-at-point file "^\\* TODO") :status)
+                      'started))
+          (should (equal (reverse fetched) (list a b b)))
+          (should (plist-get stubs :subscriptions))
+          (agenda-workspace-runner--task-settled "retry"))))))
+
+(ert-deftest agenda-workspace-timeout-ignores-stale-shell ()
+  (agenda-workspace-tests-with-file
+    (with-temp-file file
+      (insert "* TODO Work :TASK:\n:PROPERTIES:\n:ID: slow\n:DIR: " dir "\n:END:\n"))
+    (agenda-workspace-tests-with-shell-stubs stubs
+      (agenda-workspace-tests-start-at-point file "^\\* TODO")
+      (agenda-workspace-runner--startup-expired "slow" (current-buffer))
+      (should (gethash "slow" agenda-workspace-runner--tasks))
+      (agenda-workspace-runner--startup-expired "slow" (plist-get stubs :shell-buffer))
+      (should-not (gethash "slow" agenda-workspace-runner--tasks))
+      (should (equal "DECIDING" (plist-get (agenda-workspace--task-by-id "slow") :todo))))))
+
+(ert-deftest agenda-workspace-read-only-acp-is-session-local ()
+  (require 'acp)
+  (with-temp-buffer
+    (let* ((info '(:agent "codex" :stage (:edits nil) :config ((:identifier . codex))))
+           (args `((:state . ((:buffer . ,(current-buffer))))
+                   (:acp-request . ((id . 1) (method . "fs/write_text_file")))))
+           replies)
+      (cl-letf (((symbol-function 'acp-send-response)
+                 (lambda (&rest keys) (push (plist-get keys :response) replies)))
+                ((symbol-function 'agent-shell-config-options)
+                 (lambda () '(((:category . "mode") (:current-value . "workspace-write"))))))
+        (should-not (agenda-workspace-runner--guard-request args))
+        (agenda-workspace-runner--protect-shell (current-buffer) info nil)
+        (should (equal "read-only" (funcall (map-elt
+                                             (agenda-workspace-runner--shell-config info nil)
+                                             :default-session-mode-id))))
+        (should-error (agenda-workspace-runner--check-mode (current-buffer) info nil))
+        (should (agenda-workspace-runner--guard-request args))
+        (should (map-elt (car replies) :error))
+        (setf (alist-get :acp-request args)
+              '((id . 2) (method . "session/request_permission")
+                (params . ((toolCall . ((kind . "execute")))))))
+        (should (agenda-workspace-runner--guard-request args))
+        (should (equal "cancelled" (map-nested-elt (car replies) '(:result outcome outcome))))
+        (should (= 2 (length replies)))))))
 
 (provide 'agenda-workspace-tests)
 
