@@ -17,9 +17,9 @@
      ":PROPERTIES:\n:ID: task-1\n:END:\n"
      ":LOGBOOK:\n"
      "- State \"TODO\" from \"WORKING\"     [2026-12-22 Tue 10:00] \\\\\n"
-     "- Note taken on [2026-12-22 Tue 10:12] \\\\\n"
-     "  [AI:omp] [analysis] root cause in qt6-wayland\n"
-     "  https://github.com/example/repo/pull/34\n"
+      "- Note taken on [2026-12-22 Tue 10:12] \\\\ [AI:omp]\n"
+      "  root cause in qt6-wayland\n"
+      "  https://github.com/example/repo/pull/34\n"
      "- CLOCK: [2026-12-22 Tue 10:15]--[2026-12-22 Tue 10:20] =>  0:05\n"
      ":END:\n")
     (goto-char (point-min))
@@ -28,15 +28,38 @@
       (should (= (length notes) 1))
       (should (equal (plist-get first :timestamp)
                      "[2026-12-22 Tue 10:12]"))
-      (should (string-match-p "\\[AI:omp\\] \\[analysis\\]" (plist-get first :text)))
+      (should (plist-get first :ai))
+      (should (equal (plist-get first :marker) "[AI:omp]"))
       (should (string-match-p "pull/34" (plist-get first :text)))
-      (let ((long (concat "[AI:omp] [result] " (make-string 2000 ?x))))
+      (let ((skill-org-log-note-fill-column 40)
+            (long (concat "Root cause https://github.com/example/repo/pull/34 "
+                          (mapconcat (lambda (i) (format "word%d" i))
+                                     (number-sequence 1 40) " "))))
         (goto-char (point-min))
-        (skill-org-add-note long "[AI:omp] [result] ")
-        (let ((added (car (last (skill-org-log-notes)))))
-          (should (string-prefix-p "[AI:omp] [result] " (plist-get added :text)))
-          (should (> (length (plist-get added :text)) 2000))
-          (should (string-match-p ":LOGBOOK:" (buffer-string))))))))
+        (skill-org-add-note long "[AI:omp] ")
+        (let* ((added (car (last (skill-org-log-notes))))
+               (lines (split-string (plist-get added :text) "\n")))
+          (should (plist-get added :ai))
+          (should (equal (plist-get added :marker) "[AI:omp]"))
+          (should (string-match-p
+                   "https://github.com/example/repo/pull/34"
+                   (plist-get added :text)))
+          (should (seq-every-p
+                   (lambda (line)
+                     (or (string-match-p "https://" line)
+                         (<= (length line) 40)))
+                   lines))
+          (should (string-match-p ":LOGBOOK:" (buffer-string)))
+          (should-not (string-match-p "  \\[AI:omp\\]"
+                                      (buffer-string)))
+          (let ((header
+                 (seq-find (lambda (line)
+                             (and (string-prefix-p "- Note taken on" line)
+                                  (string-match-p "\\[AI:omp\\]"
+                                                  line)))
+                           (split-string (buffer-string) "\n"))))
+            (should header)
+            (should (string-match-p (regexp-quote "\\\\") header))))))))
 
 (ert-deftest skill-org-flagging-note-round-trips-single-line-encoding ()
   (with-temp-buffer
@@ -65,7 +88,48 @@
                (note (car notes)))
           (should (= (length notes) 1))
           (should (equal (plist-get note :timestamp) timestamp))
-          (should (equal (plist-get note :text) "[AI:omp] custom heading")))))))
+          (should (equal (plist-get note :text) "custom heading"))
+          (should (equal (plist-get note :marker) "[AI:omp]"))
+          (should (plist-get note :ai)))))))
+(ert-deftest skill-org-note-header-markers-distinguish-human-and-ai ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* TODO Task\n:PROPERTIES:\n:ID: task-1\n:END:\n")
+    (goto-char (point-min))
+    (skill-org-add-note "human analysis")
+    (skill-org-add-note "ai result" "[AI:omp]")
+    (let* ((notes (skill-org-log-notes))
+           (human (seq-find
+                   (lambda (note)
+                     (equal (plist-get note :text) "human analysis"))
+                   notes))
+           (ai (seq-find
+                (lambda (note)
+                  (equal (plist-get note :text) "ai result"))
+                notes)))
+      (should (= (length notes) 2))
+      (should human)
+      (should ai)
+      (should-not (plist-get human :ai))
+      (should-not (plist-get human :marker))
+      (should (plist-get ai :ai))
+      (should (equal (plist-get ai :marker) "[AI:omp]"))
+      (let ((header (seq-find
+                     (lambda (line)
+                       (string-match-p "\\[AI:omp\\]" line))
+                     (split-string (buffer-string) "\n"))))
+        (should header)
+        (should (string-prefix-p "- Note taken on" header)))
+      (with-temp-buffer
+        (org-mode)
+        (insert "* TODO Legacy\n"
+                ":LOGBOOK:\n"
+                "- Note taken on [2026-12-22 Tue 10:12] \\\\\n"
+                "  [AI:omp] legacy body marker\n"
+                ":END:\n")
+        (let ((note (car (skill-org-log-notes))))
+          (should-not (plist-get note :ai))
+          (should-not (plist-get note :marker)))))))
 
 (ert-deftest skill-org-id-lookup-reports-missing-and-ambiguous-results ()
   (let* ((root (make-temp-file "skill-org-ids-" t))

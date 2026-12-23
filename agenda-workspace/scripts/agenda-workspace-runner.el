@@ -1025,7 +1025,11 @@ Use `agenda-workspace-runner-open-session' to visit it."
       (ignore-errors (kill-buffer buffer)))))
 
 (defun agenda-workspace-runner-answer-at-point ()
-  "Interactively answer the DECIDING task at point or on the agenda line."
+  "Clear DECIDING flags and return the task at point to TODO.
+
+Write your own analysis through Emacs Org note commands such as
+`org-add-note' or `org-agenda-add-note'; the next resume sends new
+human LOGBOOK notes after the latest AI note."
   (interactive)
   (agenda-workspace-runner--load)
   (let* ((task (agenda-workspace-runner--task-ref-at-point))
@@ -1035,20 +1039,17 @@ Use `agenda-workspace-runner-open-session' to visit it."
     (unless (equal (plist-get task :todo) "DECIDING")
       (user-error "Current task is %s, not DECIDING"
                   (or (plist-get task :todo) "unmanaged")))
-    (let ((text (read-string "Answer (C-q C-j for newline): ")))
-      (when (string-empty-p (string-trim text))
-        (user-error "Answer cannot be empty"))
-      (let ((result
-             (agenda-workspace-run
-              (list :operation 'answer :id id :text text
-                    :authorization 'explicit))))
-        (if (eq (plist-get result :status) 'ok)
-            (progn
-              (message "Answered task %s; status returned to TODO" id)
-              result)
-          (user-error "%s"
-                      (or (plist-get (plist-get result :error) :message)
-                          "Answer failed")))))))
+    (let ((result
+           (agenda-workspace-run
+            (list :operation 'answer :id id
+                  :authorization 'explicit))))
+      (if (eq (plist-get result :status) 'ok)
+          (progn
+            (message "Task %s returned to TODO; record your analysis with an Org note command" id)
+            result)
+        (user-error "%s"
+                    (or (plist-get (plist-get result :error) :message)
+                        "Answer failed"))))))
 
 (defun agenda-workspace-runner-open-session ()
   "Jump to the agent-shell session buffer for the task at point."
@@ -1085,7 +1086,7 @@ Use `agenda-workspace-runner-open-session' to visit it."
 Interrupt and close the task's agent-shell session, remove its runtime,
 and move the task to DECIDING with a cancellation note.  The saved
 AGENT_SESSION is kept so the next dispatch can resume or report the
-cancellation through `answer'."
+cancellation through `answer' and a human LOGBOOK note."
   (interactive)
   (agenda-workspace-runner--load)
   (let* ((task (agenda-workspace-runner--task-ref-at-point))

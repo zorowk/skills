@@ -201,7 +201,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
       (should (eq (plist-get note :status) 'ok))
       (should (equal (plist-get (plist-get note :data) :todo) "WORKING"))
       (let ((text (agenda-workspace-tests-file-text file)))
-        (should (string-match-p "\\[AI:omp\\] \\[analysis\\]" text))
+        (should (string-match-p "\\[AI:omp\\]" text))
         (should (string-match-p "pull/34" text))
         (should (> (length text) 1800)))
       (let ((progress (agenda-workspace-run
@@ -243,7 +243,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
         (should (equal (plist-get (plist-get complete :data) :todo) "REVIEW"))
         (should-not (plist-get (plist-get complete :data) :flagged))
         (should-not (plist-get (plist-get complete :data) :flagging-note))
-        (should (string-match-p "\\[AI:omp\\] \\[result\\]"
+        (should (string-match-p "\\[AI:omp\\]"
                                 (agenda-workspace-tests-file-text file))))
       (let ((listed (agenda-workspace-run '(:operation list :tags ("BUG")))))
         (should (eq (plist-get listed :status) 'ok))
@@ -254,7 +254,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
           (should (equal (plist-get task :session) "sess-1"))
           (should (equal (plist-get task :todo) "DECIDING")))))))
 
-(ert-deftest agenda-workspace-answer-updates-flagging-note ()
+(ert-deftest agenda-workspace-answer-clears-flags-without-note ()
   (agenda-workspace-tests-with-file
     (with-temp-file file
       (insert
@@ -265,21 +265,18 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
        ":THEFLAGGINGNOTE: Need input\n:END:\n"))
     (let ((unauthorized
            (agenda-workspace-run
-            '(:operation answer :id "task-decide" :text "Use option B"))))
+            '(:operation answer :id "task-decide"))))
       (should (eq (agenda-workspace-tests-error-code unauthorized)
                   'authorization-required)))
     (let* ((result
             (agenda-workspace-run
-             '(:operation answer :id "task-decide" :text "Use option B"
+             '(:operation answer :id "task-decide"
                :authorization explicit)))
            (data (plist-get result :data)))
       (should (eq (plist-get result :status) 'ok))
       (should (equal (plist-get data :todo) "TODO"))
-      (should (plist-get data :flagged))
-      (should (string-match-p "Need input"
-                              (plist-get data :flagging-note)))
-      (should (string-match-p "User answer: Use option B"
-                              (plist-get data :flagging-note)))
+      (should-not (plist-get data :flagged))
+      (should-not (plist-get data :flagging-note))
       (let ((buffer (find-file-noselect file)))
         (with-current-buffer buffer
           (org-with-wide-buffer
@@ -287,19 +284,21 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
            (re-search-forward "^\\*\\* TODO ")
            (should (equal (org-entry-get nil "AGENT_SESSION")
                           "sess-decide"))
-           (should (null (skill-org-log-notes)))))
+           (should-not (org-entry-get nil "THEFLAGGINGNOTE"))
+           (should-not (member "FLAGGED" (org-get-tags nil t)))
+           (should-not (skill-org-log-notes))))
         (kill-buffer buffer))
       (let ((second
              (agenda-workspace-run
-              '(:operation answer :id "task-decide" :text "again"
+              '(:operation answer :id "task-decide"
                 :authorization explicit))))
         (should (eq (agenda-workspace-tests-error-code second) 'conflict)))
       (let* ((listed (agenda-workspace-run '(:operation list)))
              (task (seq-find (lambda (item)
                                (equal (plist-get item :id) "task-decide"))
                              (plist-get listed :data))))
-        (should (string-match-p "User answer: Use option B"
-                                (plist-get task :flagging-note)))))))
+        (should (equal (plist-get task :todo) "TODO"))
+        (should-not (plist-get task :flagging-note))))))
 
 (ert-deftest agenda-workspace-dispatch-multiple-active-tasks ()
   (agenda-workspace-tests-with-file
@@ -430,18 +429,20 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                                        (buffer-string))))))
       (should-not (gethash "task-3856" agenda-workspace-runner--tasks)))))
 
-(ert-deftest agenda-workspace-session-resume-uses-agent-shell-and-flag-note ()
+(ert-deftest agenda-workspace-session-resume-uses-agent-shell-and-human-notes ()
   (agenda-workspace-tests-with-file
     (with-temp-file file
       (insert
        "* Tasks\n"
-       "** TODO 3856: Resume task :BUG:FLAGGED:\n"
+       "** TODO 3856: Resume task :BUG:\n"
        ":PROPERTIES:\n:ID: task-3856\n:DIR: " dir "\n:AGENT: omp\n"
        ":AGENT_SESSION: sess-1\n"
-       ":THEFLAGGINGNOTE: Need input\\n\\nUser answer: use approach B\n:END:\n"
+       ":THEFLAGGINGNOTE: AI progress only\n:END:\n"
        ":LOGBOOK:\n"
-       "- Note taken on [2026-12-22 Tue 10:00] \\\\\n"
-       "  [AI:omp] [analysis] old analysis\n"
+       "- Note taken on [2026-12-22 Tue 10:00] \\\\ [AI:omp]\n"
+       "  old analysis\n"
+       "- Note taken on [2026-12-22 Tue 10:05] \\\\\n"
+       "  use approach B\n"
        ":END:\n"))
     (agenda-workspace-tests-with-shell-stubs stubs
       (cl-letf (((symbol-function 'agenda-workspace-runner--new-shell)
@@ -459,12 +460,11 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
           (should (agenda-workspace-tests-subscription stubs 'session-restored))
           (should (agenda-workspace-tests-fire stubs 'session-restored))
           (let ((prompt (plist-get (car (plist-get stubs :prompts)) :text)))
-            (should (equal prompt
-                           (concat "User message for Org task task-3856:\n"
-                                   "Need input\n\nUser answer: use approach B")))
+            (should (equal prompt "use approach B"))
             (should-not (string-match-p "emacsclient --eval" prompt))
             (should-not (string-match-p "Execution rules" prompt))
-            (should-not (string-match-p "old analysis" prompt)))
+            (should-not (string-match-p "old analysis" prompt))
+            (should-not (string-match-p "AI progress only" prompt)))
           (let ((buffer (find-file-noselect file)))
             (with-current-buffer buffer
               (org-with-wide-buffer
@@ -483,7 +483,12 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
        "* Tasks\n"
        "** TODO 3856: Idle resume :BUG:\n"
        ":PROPERTIES:\n:ID: task-idle\n:DIR: " dir "\n:AGENT: omp\n"
-       ":AGENT_SESSION: sess-1\n:END:\n"))
+       ":AGENT_SESSION: sess-1\n"
+       ":THEFLAGGINGNOTE: AI progress only\n:END:\n"
+       ":LOGBOOK:\n"
+       "- Note taken on [2026-12-22 Tue 10:00] \\\\ [AI:omp]\n"
+       "  old analysis\n"
+       ":END:\n"))
     (agenda-workspace-tests-with-shell-stubs stubs
       (cl-letf (((symbol-function 'agenda-workspace-runner--new-shell)
                  (lambda (&rest _) (error "must resume, not start new")))
@@ -723,20 +728,36 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
            (answer (skill-tests-workflow-call
                     #'agenda-workspace-run
                     '(:operation answer :id "workflow-task"
-                      :text "choose B" :authorization explicit))))
+                      :authorization explicit))))
       (should (eq (plist-get note :status) 'ok))
       (should (eq (plist-get progress :status) 'ok))
       (should (eq (plist-get decide :status) 'ok))
       (should (eq (plist-get answer :status) 'ok))
       (should (equal (plist-get (plist-get answer :data) :todo) "TODO"))
-      (should (string-match-p "User answer: choose B"
-                              (plist-get (plist-get answer :data) :flagging-note)))
+      (should-not (plist-get (plist-get answer :data) :flagging-note))
+      (let ((buffer (find-file-noselect file)))
+        (with-current-buffer buffer
+          (org-with-wide-buffer
+           (goto-char (point-min))
+           (re-search-forward "^\\*\\* TODO ")
+           (let ((notes (skill-org-log-notes)))
+             (should (seq-some
+                      (lambda (note)
+                        (and (plist-get note :ai)
+                             (string-match-p "analysis https://example.com/spec"
+                                             (plist-get note :text))))
+                      notes))
+             (should-not (seq-some
+                          (lambda (note)
+                            (equal (plist-get note :text) "choose B"))
+                          notes)))))
+        (kill-buffer buffer))
       (skill-tests-record-workflow
        "agenda-workspace note decide answer"
        '((:name "session-scoped note" :passed t)
          (:name "flagging note updated" :passed t)
          (:name "decision enters DECIDING" :passed t)
-         (:name "answer stays in flagging note and returns to TODO" :passed t))))))
+         (:name "answer clears flags without LOGBOOK note" :passed t))))))
 
 (ert-deftest agenda-workspace-agenda-shortcut-starts-single-entry ()
   (agenda-workspace-tests-with-file
@@ -846,17 +867,13 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
        (goto-char (point-min))
        (re-search-forward "^\\*\\* DECIDING ")
        (beginning-of-line)
-       (cl-letf (((symbol-function 'read-string)
-                  (lambda (&rest _) "answer from command")))
-         (agenda-workspace-runner-answer-at-point))
+       (agenda-workspace-runner-answer-at-point)
        (goto-char (point-min))
        (re-search-forward "^\\*\\* TODO ")
        (should (equal (org-entry-get nil "ID") "task-answer"))
-              (should (string-match-p "User answer: answer from command"
-                              (or (org-entry-get nil "THEFLAGGINGNOTE") "")))
-       (should-not (string-match-p
-                    "Note taken on"
-                    (or (org-entry-get nil "LOGBOOK") "")))))))
+       (should-not (org-entry-get nil "THEFLAGGINGNOTE"))
+       (should-not (member "FLAGGED" (org-get-tags nil t)))
+       (should-not (skill-org-log-notes))))))
 
 (ert-deftest agenda-workspace-preflight-checks-agenda-files ()
   (agenda-workspace-tests-with-file
@@ -1171,7 +1188,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
              (should (equal (org-entry-get nil "AGENT") "omp"))
              (should (equal (org-entry-get nil "AGENT_STAGE") "implement"))
              (should-not (org-entry-get nil "AGENT_SESSION"))
-             (should (string-match-p "\\[AI:codex\\] \\[result\\]"
+             (should (string-match-p "\\[AI:codex\\]"
                                      (buffer-string)))))
           (with-current-buffer (find-file-noselect file)
             (org-with-wide-buffer
@@ -1457,7 +1474,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
           (should (eq (plist-get (agenda-workspace-tests-start-at-point file "^\\* TODO") :status)
                       'deciding))
           (setq fail nil)
-          (agenda-workspace--answer "retry" "Fixed network")
+          (agenda-workspace--answer "retry")
           (should (eq (plist-get (agenda-workspace-tests-start-at-point file "^\\* TODO") :status)
                       'started))
           (should (equal (reverse fetched) (list a b b)))

@@ -45,8 +45,15 @@ unavailable only if an unsandboxed call fails.
 - Agents never commit, push, merge, or edit Org directly; the user reviews and
   closes tasks. Workflows advance through `complete`; `finish` skips remaining
   stages into REVIEW.
-- LOGBOOK holds durable AI-marked conclusions (`[AI:<agent>] [analysis]`,
-  `[result]`); temporary progress/questions stay in `THEFLAGGINGNOTE`/`FLAGGED`.
+- LOGBOOK marks AI authorship only on the note header line after `\\`:
+  `- Note taken on [...] \\ [AI:<agent>]`. Human notes have no marker. Inserted
+  notes wrap to `skill-org-log-note-fill-column` (default 72) while keeping
+  links intact. Temporary progress/questions stay in `THEFLAGGINGNOTE`/`FLAGGED`.
+- Resuming agent-shell sends only new human LOGBOOK notes added after the latest
+  AI note, without any wrapper prefix; AI notes and flagging-note text are never
+  sent back as user input. `answer` only clears the flagging note/FLAGGED and
+  returns the task to TODO; the user writes their own analysis with Emacs Org
+  note commands (`org-add-note`/`org-agenda-add-note`).
 - The org-agenda shortcut `W` starts or restores a single task session;
   `dispatch` handles a tag batch and forces at most one concurrent codex stage.
 

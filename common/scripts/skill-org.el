@@ -159,8 +159,14 @@ multiline content are never truncated."
            (cons "%D" (format-time-string
                        (org-time-stamp-format nil nil) time))))))
 
+(defcustom skill-org-log-note-fill-column 72
+  "Column used to wrap inserted LOGBOOK note lines.
+Long unbreakable tokens such as URLs are left intact."
+  :type 'positive-integer
+  :group 'org)
+
 (defun skill-org--note-heading-regexp ()
-  "Return a regexp matching the configured LOGBOOK note heading."
+  "Return a regexp matching the configured LOGBOOK note heading prefix."
   (let ((template (or (cdr (assq 'note org-log-note-headings)) "%t")))
     (concat "\\`"
             (replace-regexp-in-string
@@ -172,10 +178,7 @@ multiline content are never truncated."
                     (cons "%d" org-ts-regexp-inactive)
                     (cons "%D" org-ts-regexp)
                     (cons "%u" ".*?")
-                    (cons "%U" ".*?"))))
-            "[ \t]*\\(?:"
-            (regexp-quote "\\\\")
-            "\\)?\\'")))
+                    (cons "%U" ".*?")))))))
 
 (defun skill-org--note-timestamp-from-heading (heading)
   "Return the timestamp string embedded in HEADING, or nil."
@@ -183,19 +186,33 @@ multiline content are never truncated."
             (string-match org-ts-regexp heading))
     (match-string 0 heading)))
 
+(defun skill-org--fill-log-note (text)
+  "Wrap prose in TEXT to `skill-org-log-note-fill-column'."
+  (with-temp-buffer
+    (text-mode)
+    (setq-local fill-column skill-org-log-note-fill-column)
+    (insert text)
+    (fill-region (point-min) (point-max))
+    (buffer-string)))
+
 (defun skill-org-add-note (text &optional prefix)
   "Append a timestamped LOGBOOK note to the current entry.
 
-TEXT is validated with `skill-org-validate-log-note'.  PREFIX, when
-non-nil, is inserted at the start of the first note line.  Return the
-displayed timestamp string used for the note header."
+TEXT is validated with `skill-org-validate-log-note' and wrapped to
+`skill-org-log-note-fill-column'.  PREFIX, when non-nil, is placed on
+the note header line after the Org line break (for example
+\"[AI:omp] [analysis]\").  Return the displayed timestamp string."
   (setq text (skill-org-validate-log-note text))
+  (setq text (skill-org--fill-log-note text))
   (let* ((time (current-time))
          (heading (skill-org--note-heading time))
+         (marker (and (stringp prefix) (string-trim prefix)))
+         (marker (and marker (not (string-empty-p marker)) marker))
          (org-log-into-drawer t))
     (goto-char (org-log-beginning t))
-    (insert "- " heading " \\\\\n  "
-            (or prefix "")
+    (insert "- " heading " \\\\"
+            (if marker (concat " " marker) "")
+            "\n  "
             (replace-regexp-in-string
              "\n" "\n  " (skill-org-drawer-content text))
             "\n")
@@ -224,23 +241,39 @@ for the heading format; state and clock log lines are excluded."
                      (lines (split-string raw "\n"))
                      (header (car lines))
                      (body (cdr lines))
-                     (timestamp (and (string-match-p heading-regexp header)
+                     (timestamp (and (string-match heading-regexp header)
                                      (skill-org--note-timestamp-from-heading
                                       header))))
                 (when timestamp
-                  (push
-                   (list :timestamp timestamp
-                         :text
-                         (string-trim
-                          (mapconcat
-                           (lambda (line)
-                             (if (and (> indent 0)
-                                      (string-prefix-p
-                                       (make-string indent ?\s) line))
-                                 (substring line indent)
-                               line))
-                           body "\n")))
-                   notes)))))))
+                  (let* ((tail (string-trim
+                                (substring header (match-end 0))))
+                         (marker
+                          (cond
+                           ((string-empty-p tail) nil)
+                           ((string-prefix-p "\\\\" tail)
+                            (let ((value (string-trim (substring tail 2))))
+                              (unless (string-empty-p value) value)))
+                           (t tail)))
+                         (text
+                          (string-trim
+                           (mapconcat
+                            (lambda (line)
+                              (if (and (> indent 0)
+                                       (string-prefix-p
+                                        (make-string indent ?\s) line))
+                                  (substring line indent)
+                                line))
+                            body "\n")))
+                         (ai
+                          (and marker
+                               (string-match-p
+                                "\\`\\[AI:[^]]+\\]" marker))))
+                    (push
+                     (list :timestamp timestamp
+                           :text text
+                           :marker marker
+                           :ai (and ai t))
+                     notes))))))))
       (sort (nreverse notes)
             (lambda (left right)
               (time-less-p

@@ -48,8 +48,14 @@
 - codex 分析认为无需改代码时可调用 =finish= 直接进入 =REVIEW=，跳过后面的阶段。
 - 审核使用新的 codex 会话，只读查看 worktree diff/测试；需要修改时通过 =decide= 进入
   =DECIDING=，不自动循环。
-- LOGBOOK 中 AI 记录使用 =[AI:<agent>] [analysis]=、=[result]= 前缀，保留链接与多行；
-  下一阶段的 prompt 自动带上人工分析（无 =[AI:]= 标记）和之前的 AI 记录。
+- LOGBOOK 中 AI 记录把标记写在 =- Note taken on [...] \\=[= 这一行之后：
+  =- Note taken on [...] \\ [AI:<agent>]=；这一行下面的内容全部属于该 AI 记录。
+  人工 note 的标题行没有标记，不再兼容旧正文标记格式。
+- 写入的 LOGBOOK 内容按 =skill-org-log-note-fill-column=（默认 72）限制行宽；
+  URL/链接等不可断词保持完整，多行与链接保留。
+- 新会话 prompt 带上人工分析（无标记）和之前的 AI 记录；恢复会话只发送最后一条
+  AI 记录之后新增的人工 LOGBOOK note 原文（不加 wrapper 前缀），绝不把 AI 记录或
+  flagging note 发回 agent-shell。
 
 * codex 接入
 - agent-shell 使用 =agent-shell-openai-make-codex-config=；需要安装
@@ -66,7 +72,7 @@
 |----+------|
 | =W= | 在后台启动或恢复当前 TODO 条目的 agent-shell（codex 忙时进入队列） |
 | =C-c C-j= | 打开任务对应的 agent-shell buffer |
-| =C-c C-r= | 回答 DECIDING 任务（多行输入用 =C-q C-j=），追加到 flagging note 并回到 TODO |
+| =C-c C-r= | 清除 DECIDING 任务的 flagging note/FLAGGED 并回到 TODO；需要分析时自己用 =org-add-note= / =org-agenda-add-note= 写入 LOGBOOK |
 | =K= | 取消当前 WORKING 任务的运行：中断并关闭 agent-shell buffer，转 DECIDING 并写入取消说明 |
 
 * Mode line
@@ -81,12 +87,12 @@
 | =list= | 聊天 agent | 分页返回任务与 session 状态 |
 | =describe= | 聊天 agent | 返回操作 schema |
 | =dispatch= | 聊天 agent / Emacs 命令 | 按 tag 派发所有 TODO 任务，创建批次进度 |
-| =note= | 任务内 agent | 追加 =[AI:<agent>] [analysis]= LOGBOOK 结论 |
+| =note= | 任务内 agent | 追加 LOGBOOK 结论，标题行标记 =\\ [AI:<agent>]= |
 | =progress= | 任务内 agent | 更新 flagging note 临时进度 |
 | =decide= | 任务内 agent | 写问题到 flagging note 并转 DECIDING |
 | =complete= | 任务内 agent | 追加结果 note；推进下一阶段或进入 REVIEW |
 | =finish= | 任务内 agent | 追加结果 note，跳过剩余阶段直接进入 REVIEW |
-| =answer= | 用户 | 把回答追加到 flagging note 并回到 TODO |
+| =answer= | 用户 | 清除 flagging note/FLAGGED，回到 TODO；不写 LOGBOOK |
 
 * Elisp 执行的固定约束
 - schema 校验、授权校验、唯一 ID、状态与 =AGENT_SESSION= 校验都在 facade 中完成；
@@ -96,10 +102,12 @@
   新建会话等待 =init-finished=，Codex 恢复也等初始化完成，其他恢复可用 =session-restored=
   并核对恢复出的 session id；=error= / =clean-up= 进入 DECIDING。异步回调校验任务 ID
   与 shell buffer 身份，旧 buffer 事件不会影响新运行。
-- 新建会话的 prompt 由 Elisp 生成（任务内容、阶段角色/权限、LOGBOOK、flagging note、
-  worktree、规则与调用模板）；恢复会话只发送非空的 flagging note。prompt 与 transport
-  使用 UTF-8 base64 占位符，facade 接收解码后按普通字符串写入 Org。
+- 新建会话的 prompt 由 Elisp 生成（任务内容、阶段角色/权限、人工与 AI LOGBOOK note、
+  worktree、规则与调用模板）；恢复会话只发送最后一条 AI note 之后新增的人工 LOGBOOK
+  note，不发送 flagging note 或 AI note。prompt 与 transport 使用 UTF-8 base64 占位符，
+  facade 接收解码后按普通字符串写入 Org。
 - =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete=/=finish= 时进入
   =DECIDING=。
-- LOGBOOK 只写分析结论与结果；临时沟通在 =THEFLAGGINGNOTE=/=FLAGGED= 中。worktree、
-  分支与 LOGBOOK 格式由共享的 =skill-git= / =skill-org= 实现。
+- LOGBOOK 只写分析结论与结果（AI 标题行带标记，人工无标记）并限制行宽；临时沟通在
+  =THEFLAGGINGNOTE=/=FLAGGED= 中。worktree、分支与 LOGBOOK 格式由共享的
+  =skill-git= / =skill-org= 实现。

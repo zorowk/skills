@@ -150,9 +150,9 @@ Each workflow is a list of stage plists with :id, :agent, :role, and
               :choices ((:authorization explicit) (:tag "BUG" "TASK"))
               :effects (:mutated))
     (answer :closed t
-            :summary "Store the user's answer in the flagging note and return the task to TODO."
-            :required (:id :text :authorization)
-            :types ((:id non-empty-string) (:text non-empty-string))
+            :summary "Clear the flagging note/FLAGGED and return a DECIDING task to TODO without writing LOGBOOK."
+            :required (:id :authorization)
+            :types ((:id non-empty-string))
             :choices ((:authorization explicit))
             :effects (:mutated)))
   "Compact request schemas for `agenda-workspace-run'.")
@@ -494,7 +494,7 @@ modeline after saving.  Return FN's value."
    id
    (lambda ()
      (let ((agent (agenda-workspace--working-context id session)))
-       (skill-org-add-note text (format "[AI:%s] [analysis] " agent))
+       (skill-org-add-note text (format "[AI:%s]" agent))
        (agenda-workspace--snapshot)))))
 
 (defun agenda-workspace--progress (id session text)
@@ -526,7 +526,7 @@ modeline after saving.  Return FN's value."
           id
           (lambda ()
             (let ((agent (agenda-workspace--working-context id session)))
-              (skill-org-add-note text (format "[AI:%s] [result] " agent))
+              (skill-org-add-note text (format "[AI:%s]" agent))
               (agenda-workspace--set-todo-state "REVIEW")
               (skill-org-clear-flagging-note)
               (agenda-workspace--snapshot))))))
@@ -544,7 +544,7 @@ modeline after saving.  Return FN's value."
                      (task (agenda-workspace--snapshot))
                      (stages (agenda-workspace--task-stages task))
                      (next (agenda-workspace--next-stage task stages)))
-                (skill-org-add-note text (format "[AI:%s] [result] " agent))
+                (skill-org-add-note text (format "[AI:%s]" agent))
                 (if next
                     (progn
                       (org-entry-put nil "AGENT_STAGE" (plist-get next :id))
@@ -567,12 +567,11 @@ modeline after saving.  Return FN's value."
   "Append result TEXT, skip remaining workflow stages, and enter REVIEW."
   (agenda-workspace--review-task id session text))
 
-(defun agenda-workspace--answer (id text)
-  "Store human answer TEXT in DECIDING task ID's flagging note, return to TODO.
+(defun agenda-workspace--answer (id)
+  "Clear flags and return DECIDING task ID to TODO without writing LOGBOOK.
 
-Temporary conversation stays in the flagging note instead of LOGBOOK; the
-agent-shell session keeps the conversation history and the next dispatch
-resumes it by AGENT_SESSION."
+The user writes any own analysis or answer through Emacs Org note commands;
+AGENT_SESSION is preserved so the next dispatch resumes with new human notes."
   (agenda-workspace--mutate
    id
    (lambda ()
@@ -583,14 +582,9 @@ resumes it by AGENT_SESSION."
           (format "Task %s is %s, not DECIDING" id (or state "unmanaged"))
           :target-type 'agenda-task :target id
           :retry 'never :required-action 'refresh-state))
-       (let* ((previous (skill-org-flagging-note t))
-              (entry (format "User answer: %s" text))
-              (note (if previous
-                        (concat previous "\n\n" entry)
-                      entry)))
-         (skill-org-set-flagging-note note)
-         (agenda-workspace--set-todo-state "TODO")
-         (agenda-workspace--snapshot))))))
+       (skill-org-clear-flagging-note)
+       (agenda-workspace--set-todo-state "TODO")
+       (agenda-workspace--snapshot)))))
 
 (defun agenda-workspace--finish-working (id reason strict)
   "Move WORKING task ID to DECIDING with REASON and return non-nil.
@@ -662,8 +656,19 @@ Do nothing when the task already left WORKING."
         (string-trim (apply #'concat (nreverse chunks)))))))
 
 (defun agenda-workspace--ai-note-p (note)
-  "Return non-nil when NOTE text starts with an AI agent marker."
-  (string-match-p "\\`\\[AI:[^]]+\\]" (or (plist-get note :text) "")))
+  "Return non-nil when NOTE is marked as AI-authored."
+  (and (plist-get note :ai) t))
+
+(defun agenda-workspace--pending-human-notes ()
+  "Return human LOGBOOK notes added after the latest AI note."
+  (let (pending
+        (seen-ai nil))
+    (dolist (note (reverse (skill-org-log-notes)))
+      (if (agenda-workspace--ai-note-p note)
+          (setq seen-ai t)
+        (unless seen-ai
+          (push note pending))))
+    pending))
 
 (defun agenda-workspace--transport-decode (value)
   "Decode UTF-8 base64 VALUE from the emacsclient transport template."
@@ -704,13 +709,15 @@ Do nothing when the task already left WORKING."
   "Build the English task prompt for ID under SESSION and CONTEXT.
 
 When RESUMING is non-nil, agent-shell restores the session history itself;
-return only the pending flagging note, or nil when there is nothing to send."
+return only new human-authored LOGBOOK notes, or nil when there are none.
+AI-authored LOGBOOK notes and flagging-note text are never sent as user input."
   (org-back-to-heading t)
-  (let ((flag-note (skill-org-flagging-note t)))
-    (if resuming
-        (when flag-note
-          (format "User message for Org task %s:\n%s" id flag-note))
-      (let* ((title (org-get-heading t t t t))
+  (if resuming
+      (let ((pending (agenda-workspace--pending-human-notes)))
+        (when pending
+          (mapconcat (lambda (note) (plist-get note :text))
+                     pending "\n\n")))
+    (let* ((title (org-get-heading t t t t))
              (priority (org-entry-get nil "PRIORITY"))
              (tags (org-get-tags nil t))
              (scheduled (org-entry-get nil "SCHEDULED"))
@@ -780,9 +787,6 @@ return only the pending flagging note, or nil when there is nothing to send."
                     "This task has no Git repository: use the task directory read-only and do not modify its files."
                   "No Git repository was found."))
               (when body (concat "Task description:\n" body))
-              (when flag-note
-                (format "Pending communication in the flagging note:\n%s"
-                        flag-note))
               (when user-notes
                 (concat "User analysis and notes:\n"
                         (mapconcat
@@ -801,7 +805,7 @@ return only the pending flagging note, or nil when there is nothing to send."
                          ai-notes "\n\n")))
               rules
               (agenda-workspace--prompt-commands id session)))
-         "\n\n")))))
+         "\n\n"))))
 
 (defun agenda-workspace--prompt-for-task (id session context &optional resuming)
   "Return the prompt for task ID under SESSION without mutating Org.
@@ -887,8 +891,7 @@ Use :operation `describe' to request operation schemas when needed."
          ('answer
           (skill-runtime-result
            operation
-           (agenda-workspace--answer (plist-get request :id)
-                                     (plist-get request :text))
+           (agenda-workspace--answer (plist-get request :id))
            1 nil nil (list :mutated t)))
          (_ (error "Unknown agenda-workspace operation: %s" operation)))))))
 
