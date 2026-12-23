@@ -33,6 +33,29 @@ tag:
 Use `'(:operation describe :target OP)` for schemas. Report the server
 unavailable only if an unsandboxed call fails.
 
+## Running task agents
+
+When an Org entry asks you to use agenda-workspace, first query the running
+session via emacsclient. Substitute your original absolute working directory
+and the exact plain heading title without priority, tags or TODO keyword.
+Quote both as Elisp strings.
+
+```elisp
+(agenda-workspace-runner-context "/absolute/launch/directory" "Task title")
+```
+
+Stop if the lookup fails or the session is missing. Use the returned :id and
+:session for all reports. Only edit listed worktrees when :stage permits
+:edits and :document-only is nil. Never modify source repositories or reset.
+Analysis is read-only and records a plan with note. Implementation runs
+relevant tests. Review is read-only and uses decide for unresolved findings.
+End each turn with a successful complete (stage result), decide (question),
+or finish (skip remaining stages). Use the facade above with this request shape:
+
+```elisp
+(agenda-workspace-run '(:operation complete :id "ID" :session "SESSION" :text "Result"))
+```
+
 ## Boundaries
 
 - Do not create, split, schedule, or rewrite tasks from chat. Do not scan Org
@@ -41,7 +64,7 @@ unavailable only if an unsandboxed call fails.
   preflight. Explicit AGENT, WORKFLOW stages and existing sessions stay pinned.
   Never add automatic review stages.
 - Task agents call `note`, `progress`, `decide`, `complete`, or `finish` with
-  the task ID and session ID from their prompt. Only WORKING tasks accept them.
+  the task ID and session ID from the running session. Only WORKING tasks accept them.
 - Agents never commit, push, merge, or edit Org directly; the user reviews and
   closes tasks. Workflows advance through `complete`; `finish` skips remaining
   stages into REVIEW.

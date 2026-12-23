@@ -102,10 +102,8 @@
   新建会话等待 =init-finished=，Codex 恢复也等初始化完成，其他恢复可用 =session-restored=
   并核对恢复出的 session id；=error= / =clean-up= 进入 DECIDING。异步回调校验任务 ID
   与 shell buffer 身份，旧 buffer 事件不会影响新运行。
-- 新建会话的 prompt 由 Elisp 生成（任务内容、阶段角色/权限、人工与 AI LOGBOOK note、
-  worktree、规则与调用模板）；恢复会话只发送最后一条 AI note 之后新增的人工 LOGBOOK
-  note，不发送 flagging note 或 AI note。prompt 与 transport 使用 UTF-8 base64 占位符，
-  facade 接收解码后按普通字符串写入 Org。
+- 新会话只发送 Org 条目内容和一句使用 agenda-workspace 的提示。技能通过启动目录和
+  标题查询唯一运行中的任务，获取任务与会话 ID、阶段权限和 worktree。
 - =turn-complete= 只在任务仍为 WORKING 且缺少 =decide=/=complete=/=finish= 时进入
   =DECIDING=。
 - LOGBOOK 只写分析结论与结果（AI 标题行带标记，人工无标记）并限制行宽；临时沟通在

@@ -33,10 +33,6 @@
    (or load-file-name buffer-file-name (locate-library "agenda-workspace")))
   "Directory containing the agenda-workspace facade and runner.")
 
-(defconst agenda-workspace--facade-file
-  (expand-file-name "agenda-workspace.el" agenda-workspace--directory)
-  "Absolute path used by task prompts to load this facade.")
-
 (declare-function skill-runtime-describe "../../common/scripts/skill-runtime"
                   (schemas &optional target))
 (declare-function skill-runtime-measure "../../common/scripts/skill-runtime"
@@ -645,13 +641,14 @@ Do nothing when the task already left WORKING."
       (org-end-of-meta-data)
       (let ((start (point)) chunks)
         ;; A LOGBOOK may also occur between paragraphs.
-        (org-element-map (org-element-parse-buffer 'element) 'drawer
-          (lambda (drawer)
-            (when (equal (org-element-property :drawer-name drawer) "LOGBOOK")
-              (let ((beg (org-element-property :begin drawer)))
+        (org-element-map (org-element-parse-buffer 'element) '(drawer comment)
+          (lambda (element)
+            (when (or (eq (org-element-type element) 'comment)
+                      (equal (org-element-property :drawer-name element) "LOGBOOK"))
+              (let ((beg (org-element-property :begin element)))
                 (when (< start beg)
                   (push (buffer-substring-no-properties start beg) chunks)))
-              (setq start (max start (org-element-property :end drawer))))))
+              (setq start (max start (org-element-property :end element))))))
         (push (buffer-substring-no-properties start (point-max)) chunks)
         (string-trim (apply #'concat (nreverse chunks)))))))
 
@@ -678,134 +675,26 @@ Do nothing when the task already left WORKING."
   "Encode VALUE as UTF-8 base64 for the emacsclient transport template."
   (base64-encode-string (encode-coding-string value 'utf-8) t))
 
-(defun agenda-workspace--prompt-commands (id session)
-  "Return English facade call templates for ID with SESSION."
-  (let* ((facade agenda-workspace--facade-file)
-        (encoded-id (agenda-workspace--transport-encode id))
-        (encoded-session (agenda-workspace--transport-encode session))
-        (template
-         (lambda (operation placeholder)
-           (format
-            "emacsclient --eval '(progn (load-file \"%s\") (agenda-workspace-run (list :operation (quote %s) :id (agenda-workspace--transport-decode \"%s\") :session (agenda-workspace--transport-decode \"%s\") :text (agenda-workspace--transport-decode \"%s\"))))'"
-            facade operation encoded-id encoded-session placeholder))))
-    (string-join
-     (list
-      "Call the facade with emacsclient --eval and wait for the result; do not claim success on failure."
-      (format "Task ID: %s\nSession: %s" id session)
-      "Transport encoding: :id, :session, and :text are UTF-8 base64 decoded only during transport. Replace each BASE64_* placeholder with the standard base64 encoding of the UTF-8 text (use a single line with no whitespace); do not inline raw text or quotes."
-      (concat "Analysis conclusion (durable LOGBOOK note):\n"
-              (funcall template "note" "BASE64_UTF8_ANALYSIS_CONCLUSION"))
-      (concat "Progress (temporary flagging note):\n"
-              (funcall template "progress" "BASE64_UTF8_PROGRESS_SUMMARY"))
-      (concat "Decision or question for the user (temporary flagging note):\n"
-              (funcall template "decide" "BASE64_UTF8_QUESTION_FOR_USER"))
-      (concat "Stage completion (result kept in LOGBOOK; advances the workflow or ends in REVIEW):\n"
-              (funcall template "complete" "BASE64_UTF8_FINAL_RESULT"))
-      (concat "Early finish (skip remaining workflow stages and enter REVIEW):\n"
-              (funcall template "finish" "BASE64_UTF8_EARLY_FINISH_RESULT")))
-     "\n\n")))
-
-(defun agenda-workspace--prompt (id session context &optional resuming)
-  "Build the English task prompt for ID under SESSION and CONTEXT.
-
-When RESUMING is non-nil, agent-shell restores the session history itself;
-return only new human-authored LOGBOOK notes, or nil when there are none.
-AI-authored LOGBOOK notes and flagging-note text are never sent as user input."
+(defun agenda-workspace--prompt (_id _session _context &optional resuming)
+  "Send Org content and a skill hint, or just new human notes when RESUMING."
   (org-back-to-heading t)
   (if resuming
       (let ((pending (agenda-workspace--pending-human-notes)))
         (when pending
           (mapconcat (lambda (note) (plist-get note :text))
                      pending "\n\n")))
-    (let* ((title (org-get-heading t t t t))
-             (priority (org-entry-get nil "PRIORITY"))
-             (tags (org-get-tags nil t))
-             (scheduled (org-entry-get nil "SCHEDULED"))
-             (deadline (org-entry-get nil "DEADLINE"))
-             (dir (org-entry-get nil "DIR"))
-             (body (agenda-workspace--entry-body))
-             (notes (skill-org-log-notes))
-             (user-notes (seq-remove #'agenda-workspace--ai-note-p notes))
-             (ai-notes (seq-filter #'agenda-workspace--ai-note-p notes))
-             (worktrees (plist-get context :worktrees))
-             (document-only (plist-get context :document-only))
-             (task-snapshot (agenda-workspace--snapshot))
-             (workflow (plist-get task-snapshot :workflow))
-             (stages (agenda-workspace--task-stages task-snapshot))
-             (stage (agenda-workspace--current-stage task-snapshot stages))
-             (next (agenda-workspace--next-stage task-snapshot stages))
-             (stage-role (plist-get stage :role))
-             (stage-edits (plist-get stage :edits))
-             (stage-instructions
-              (pcase stage-role
-                ("analysis"
-                 "Stage role: analysis. Inspect code, notes, and resources read-only; do not modify files. Record findings and a concrete plan with `note`, then call `complete` to hand off, `finish` if no code change is needed, or `decide` if the user must choose.")
-                ("implement"
-                 "Stage role: implement. Use the task description and prior analysis notes, modify only the listed worktrees, run relevant tests when feasible, and call `complete` or `finish` with the result.")
-                ("review"
-                 "Stage role: review. Independently review the worktree changes (inspect git diff/status and run relevant tests if feasible) read-only; do not modify files. Call `complete` only when approved, otherwise call `decide` with concrete findings.")
-                (_
-                 "Follow the task description using the listed resources and worktrees.")))
-             (rules
-              (concat
-               "Execution rules:\n"
-               "- Do not edit Org files directly; write all state and records through the Elisp facade below.\n"
-               "- Do not commit, push, merge, or reset the source repository.\n"
-               "- For code tasks only modify the listed worktrees; never touch the source repository or files outside the task directory. Pure document tasks are read-only.\n"
-                "- End every turn by successfully calling `decide`, `complete`, or `finish` (use `decide` only when you need an answer from the user).\n"
-                "- Keep temporary progress and questions in the flagging note with `progress`/`decide`; use `note` only for durable analysis conclusions in LOGBOOK, `complete` for the stage result, and `finish` to skip remaining workflow stages.")))
-        (string-join
-         (delq nil
-               (list
-              (format "You are the execution agent for Org task %s." id)
-              (format "Title: %s" title)
-              (when priority (format "Priority: %s" priority))
-              (when tags (format "Tags: %s" (string-join tags ", ")))
-              (when scheduled (format "Scheduled: %s" scheduled))
-              (when deadline (format "Deadline: %s" deadline))
-               (format "Task directory (DIR): %s" dir)
-              (when (and workflow (stringp workflow)
-                         (not (string-empty-p (string-trim workflow))))
-                (format "Workflow: %s" (string-trim workflow)))
-              (format "Current stage: %s (role: %s, agent: %s, edits: %s)"
-                      (plist-get stage :id) stage-role
-                      (or (plist-get task-snapshot :agent)
-                          agenda-workspace-default-agent)
-                      (if stage-edits "allowed" "read-only"))
-              (format "Next stage: %s"
-                      (if next (plist-get next :id) "none (complete/finish ends in REVIEW)"))
-              stage-instructions
-              (if worktrees
-                  (concat "Repositories and worktrees:\n"
-                          (mapconcat
-                           (lambda (entry)
-                             (format "- repository: %s\n  worktree: %s"
-                                     (plist-get entry :repository)
-                                     (plist-get entry :worktree)))
-                           worktrees "\n"))
-                (if document-only
-                    "This task has no Git repository: use the task directory read-only and do not modify its files."
-                  "No Git repository was found."))
-              (when body (concat "Task description:\n" body))
-              (when user-notes
-                (concat "User analysis and notes:\n"
-                        (mapconcat
-                         (lambda (note)
-                           (format "[%s]\n%s"
-                                   (plist-get note :timestamp)
-                                   (plist-get note :text)))
-                         user-notes "\n\n")))
-              (when ai-notes
-                (concat "Previous agent LOGBOOK records:\n"
-                        (mapconcat
-                         (lambda (note)
-                           (format "[%s]\n%s"
-                                   (plist-get note :timestamp)
-                                   (plist-get note :text)))
-                         ai-notes "\n\n")))
-              rules
-              (agenda-workspace--prompt-commands id session)))
-         "\n\n"))))
+    (let ((body (agenda-workspace--entry-body)))
+      (string-join
+       (delq nil
+             (list (org-get-heading nil t nil t)
+                   (org-entry-get nil "SCHEDULED")
+                   (when-let* ((deadline (org-entry-get nil "DEADLINE")))
+                     (concat "DEADLINE: " deadline))
+                   (unless (string-empty-p body) body)
+                   (when-let* ((notes (skill-org-log-notes)))
+                     (mapconcat (lambda (note) (plist-get note :text)) notes "\n\n"))
+                   "Use the agenda-workspace skill."))
+       "\n\n"))))
 
 (defun agenda-workspace--prompt-for-task (id session context &optional resuming)
   "Return the prompt for task ID under SESSION without mutating Org.

@@ -477,6 +477,29 @@ create it inside DIR named <repo>-<suffix>."
              :reason (plist-get launch :reason)))
       (agenda-workspace-runner--release-codex-slot))))
 
+(defun agenda-workspace-runner-context (cwd title)
+  "Return reporting and worktree details for one running task in CWD with TITLE."
+  (let (matches)
+    (maphash
+     (lambda (id runtime)
+       (let ((info (plist-get runtime :info))
+             (context (plist-get runtime :context))
+             (buffer (plist-get runtime :buffer)))
+         (when (and (eq (plist-get runtime :phase) 'running)
+                    (buffer-live-p buffer)
+                    (equal title (plist-get info :title))
+                    (file-equal-p cwd (plist-get context :cwd)))
+           (push (list :id id :session (agent-shell-session-id :shell-buffer buffer)
+                       :stage (plist-get info :stage)
+                       :next-stage (plist-get info :next-stage)
+                       :document-only (plist-get context :document-only)
+                       :worktrees (plist-get context :worktrees))
+                 matches))))
+     agenda-workspace-runner--tasks)
+    (unless (= (length matches) 1)
+      (user-error "Expected one running agenda task, found %d" (length matches)))
+    (car matches)))
+
 (defun agenda-workspace-runner--finalize-submit (runtime buffer session-id)
   "Submit the RUNTIME prompt in BUFFER and record SESSION-ID."
   (let* ((id (plist-get runtime :id))

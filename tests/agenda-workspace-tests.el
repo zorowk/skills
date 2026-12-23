@@ -148,6 +148,15 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
     (when (eq (plist-get args :event) event)
       (funcall (plist-get args :on-event) nil))))
 
+(ert-deftest agenda-workspace-body-skips-comments ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Task\n# WORKFLOW: [analyze|plan|verify]\n# TAG: [TASK|BUG]\n")
+    (should (equal (agenda-workspace--entry-body) ""))
+    (insert "Details\n#+begin_src sh\n# keep\n#+end_src\n")
+    (should (equal (agenda-workspace--entry-body)
+                   "Details\n#+begin_src sh\n# keep\n#+end_src"))))
+
 (ert-deftest agenda-workspace-body-is-local-and-preserves-other-drawers ()
   (with-temp-buffer
     (org-mode)
@@ -376,14 +385,15 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
           (should (string-match-p "3856: Scaling task" prompt))
           (should (string-match-p "user pre-analysis" prompt))
           (should (string-match-p "https://example.com/bug" prompt))
-          (should (string-match-p "read-only" prompt))
-          (should (string-match-p "You are the execution agent" prompt))
-          (should (string-match-p "emacsclient --eval" prompt))
-          (should (string-match-p "Session: session-123" prompt))
-          (should (string-match-p "agenda-workspace--transport-decode" prompt))
-          (should (string-match-p "BASE64_UTF8_ANALYSIS_CONCLUSION" prompt))
-          (should (string-match-p (regexp-quote agenda-workspace--facade-file) prompt))
-          (should-not (string-match-p "taskctl" prompt)))
+          (should (string-suffix-p "Use the agenda-workspace skill." prompt))
+          (dolist (fragment '("session-123" "task-3856" "Execution rules" "base64"
+                              "emacsclient" "SKILL.md" "Current stage"))
+            (should-not (string-search fragment prompt)))
+          (let ((ctx (agenda-workspace-runner-context dir "3856: Scaling task")))
+            (should (equal (plist-get ctx :id) "task-3856"))
+            (should (equal (plist-get ctx :session) "session-123"))
+            (should (plist-get ctx :document-only)))
+          (should-error (agenda-workspace-runner-context dir "other") :type 'user-error))
         (let ((buffer (find-file-noselect file)))
           (with-current-buffer buffer
             (org-with-wide-buffer
@@ -1160,11 +1170,9 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
             (should (eq (plist-get outcome :status) 'started)))
           (agenda-workspace-tests-fire stubs 'init-finished)
           (let ((prompt (plist-get (car (plist-get stubs :prompts)) :text)))
-            (should (string-match-p "Workflow: plan" prompt))
-            (should (string-match-p "Current stage: analysis" prompt))
-            (should (string-match-p "Stage role: analysis" prompt))
-            (should (string-match-p "BASE64_UTF8_EARLY_FINISH_RESULT" prompt))
-            (should (string-match-p "read-only" prompt)))
+            (should (equal prompt "3856: Plan workflow :BUG:\n\nUse the agenda-workspace skill."))
+            (let ((ctx (agenda-workspace-runner-context dir "3856: Plan workflow")))
+              (should (equal (plist-get (plist-get ctx :stage) :role) "analysis"))))
           (with-current-buffer (find-file-noselect file)
             (org-with-wide-buffer
              (goto-char (point-min))
@@ -1233,8 +1241,7 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
       (let* ((prompts (plist-get stubs :prompts))
              (latest (plist-get (car prompts) :text)))
         (should (>= (length prompts) 2))
-        (should (string-match-p "Current stage: implement" latest))
-        (should (string-match-p "Stage role: implement" latest))
+        (should-not (string-search "Current stage" latest))
         (should (string-match-p "analysis complete" latest)))
       (with-current-buffer (find-file-noselect file)
         (org-with-wide-buffer
