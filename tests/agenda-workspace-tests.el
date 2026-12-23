@@ -148,6 +148,31 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
     (when (eq (plist-get args :event) event)
       (funcall (plist-get args :on-event) nil))))
 
+(ert-deftest agenda-workspace-body-is-local-and-preserves-other-drawers ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* Previous\n* TODO Job\nSCHEDULED: <2026-12-22 Tue>\n"
+            ":PROPERTIES:\n:ID: job\n:END:\n"
+            ":LOGBOOK:\nfirst\n:END:\n"
+            "Before\n:NOTES:\nkeep\n:END:\n"
+            ":LOGBOOK:\nsecond\n:END:\nAfter\n"
+            "** Child\nchild text\n* Next\n")
+    (goto-char (point-min))
+    (search-forward "Before")
+    (let ((original (point))
+          (parse (symbol-function 'org-element-parse-buffer))
+          bounds)
+      (cl-letf (((symbol-function 'org-element-parse-buffer)
+                 (lambda (&rest args)
+                   (setq bounds (cons (point-min) (point-max)))
+                   (apply parse args))))
+        (should (equal (agenda-workspace--entry-body)
+                       "Before\n:NOTES:\nkeep\n:END:\nAfter")))
+      (should (= (point) original))
+      (should-not (buffer-narrowed-p))
+      (should (= (car bounds) (org-entry-beginning-position)))
+      (should (= (cdr bounds) (org-entry-end-position))))))
+
 (ert-deftest agenda-workspace-session-protocol-and-logbook ()
   (agenda-workspace-tests-with-file
     (with-temp-file file

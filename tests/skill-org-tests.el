@@ -46,7 +46,9 @@
     (skill-org-set-flagging-note "line one\nline two")
     (should (member "FLAGGED" (org-get-tags nil t)))
     (should (equal (skill-org-flagging-note) "line one\\nline two"))
+    (should (equal (skill-org-flagging-note t) "line one\nline two"))
     (skill-org-clear-flagging-note)
+    (should-not (skill-org-flagging-note t))
     (should-not (member "FLAGGED" (org-get-tags nil t)))
     (should-not (skill-org-flagging-note))))
 

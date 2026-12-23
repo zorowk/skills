@@ -26,7 +26,7 @@
   (skill-loader-load (expand-file-name "skill-runtime.el" common)
                      'skill-runtime-api-version 1)
   (skill-loader-load (expand-file-name "skill-org.el" common)
-                     'skill-org-api-version 1))
+                     'skill-org-api-version 2))
 
 (defconst agenda-workspace--directory
   (file-name-directory
@@ -54,6 +54,7 @@
 (defvar org-agenda-files)
 (defvar org-blocker-hook)
 (defvar org-inhibit-logging)
+(declare-function skill-org-normalize-files "../../common/scripts/skill-org" (files))
 (declare-function skill-org-save "../../common/scripts/skill-org" ())
 (declare-function skill-org-item-at-point "../../common/scripts/skill-org"
                   (&optional create-id))
@@ -65,7 +66,7 @@
 (declare-function skill-org-add-note "../../common/scripts/skill-org"
                   (text &optional prefix))
 (declare-function skill-org-log-notes "../../common/scripts/skill-org" ())
-(declare-function skill-org-flagging-note "../../common/scripts/skill-org" ())
+(declare-function skill-org-flagging-note "../../common/scripts/skill-org" (&optional decode))
 (declare-function skill-org-set-flagging-note "../../common/scripts/skill-org" (text))
 (declare-function skill-org-clear-flagging-note "../../common/scripts/skill-org" ())
 (declare-function skill-org-refresh-agenda "../../common/scripts/skill-org" ())
@@ -163,7 +164,7 @@ Resolve `org-agenda-files' through Org's own helper with UNRESTRICTED
 non-nil so an active agenda restriction does not hide other task files.
 String, list, and directory entries keep Org's semantics."
   (require 'org-agenda)
-  (delete-dups (mapcar #'expand-file-name (org-agenda-files t))))
+  (skill-org-normalize-files (org-agenda-files t)))
 
 (defconst agenda-workspace-required-todo-states
   '("WORKING" "DECIDING" "REVIEW")
@@ -213,13 +214,6 @@ String, list, and directory entries keep Org's semantics."
           nil t t))
   (agenda-workspace-runner-dispatch-tag (string-trim tag)))
 
-(defun agenda-workspace--flagging-note-text ()
-  "Return the current flagging note with encoded newlines decoded, or nil."
-  (let ((note (skill-org-flagging-note)))
-    (and (stringp note)
-         (not (string-empty-p (string-trim note)))
-         (replace-regexp-in-string "\\\\n" "\n" (string-trim note)))))
-
 (defun agenda-workspace--snapshot ()
   "Return a compact snapshot of the current Org task heading."
   (let* ((item (skill-org-item-at-point))
@@ -232,7 +226,7 @@ String, list, and directory entries keep Org's semantics."
                   :workflow (org-entry-get nil "WORKFLOW")
                   :agent-stage (org-entry-get nil "AGENT_STAGE")
                   :flagged (and (member "FLAGGED" tags) t)
-                  :flagging-note (agenda-workspace--flagging-note-text)
+                  :flagging-note (skill-org-flagging-note t)
                   :file (cdr (assq 'file item))
                   :line (cdr (assq 'line item))))))
 
@@ -452,7 +446,7 @@ modeline after saving.  Return FN's value."
 
 (defun agenda-workspace--set-flagging-reason (reason)
   "Set the flagging note to REASON while preserving any existing note."
-  (let ((previous (agenda-workspace--flagging-note-text)))
+  (let ((previous (skill-org-flagging-note t)))
     (skill-org-set-flagging-note
      (if previous
          (concat previous "\n\n" reason)
@@ -589,7 +583,7 @@ resumes it by AGENT_SESSION."
           (format "Task %s is %s, not DECIDING" id (or state "unmanaged"))
           :target-type 'agenda-task :target id
           :retry 'never :required-action 'refresh-state))
-       (let* ((previous (agenda-workspace--flagging-note-text))
+       (let* ((previous (skill-org-flagging-note t))
               (entry (format "User answer: %s" text))
               (note (if previous
                         (concat previous "\n\n" entry)
@@ -649,43 +643,23 @@ Do nothing when the task already left WORKING."
      (agenda-workspace--snapshot))))
 
 (defun agenda-workspace--entry-body ()
-  "Return current entry body using the Org parser.
-
-Exclude planning lines, the property drawer, the LOGBOOK drawer, and child
-subtrees; the caller gets Org's parsed entry content rather than a manual
-text parse."
+  "Return task text without metadata, LOGBOOK drawers or child entries."
   (save-excursion
-    (org-back-to-heading t)
-    (let* ((heading (org-element-at-point))
-           (beg (org-element-property :contents-begin heading))
-           (end (save-excursion (outline-next-heading) (point))))
-      (when (and beg end (< beg end))
-        (let ((ranges
-               (org-element-map (org-element-parse-buffer)
-                   '(planning property-drawer drawer)
-                 (lambda (element)
-                   (let ((begin (org-element-property :begin element))
-                         (finish (org-element-property :end element)))
-                     (when
-                         (and begin finish
-                              (<= beg begin)
-                              (<= finish end)
-                              (or (not (eq (org-element-type element) 'drawer))
-                                  (equal (org-element-property
-                                          :drawer-name element)
-                                         "LOGBOOK")))
-                       (cons begin finish)))))))
-          (let ((position beg)
-                (chunks nil))
-            (dolist (range (sort ranges (lambda (left right)
-                                         (< (car left) (car right)))))
-              (when (< position (car range))
-                (push (buffer-substring-no-properties position (car range))
-                      chunks))
-              (setq position (max position (cdr range))))
-            (when (< position end)
-              (push (buffer-substring-no-properties position end) chunks))
-            (string-trim (apply #'concat (nreverse chunks)))))))))
+    (save-restriction
+      (org-back-to-heading t)
+      (narrow-to-region (point) (org-entry-end-position))
+      (org-end-of-meta-data)
+      (let ((start (point)) chunks)
+        ;; A LOGBOOK may also occur between paragraphs.
+        (org-element-map (org-element-parse-buffer 'element) 'drawer
+          (lambda (drawer)
+            (when (equal (org-element-property :drawer-name drawer) "LOGBOOK")
+              (let ((beg (org-element-property :begin drawer)))
+                (when (< start beg)
+                  (push (buffer-substring-no-properties start beg) chunks)))
+              (setq start (max start (org-element-property :end drawer))))))
+        (push (buffer-substring-no-properties start (point-max)) chunks)
+        (string-trim (apply #'concat (nreverse chunks)))))))
 
 (defun agenda-workspace--ai-note-p (note)
   "Return non-nil when NOTE text starts with an AI agent marker."
@@ -732,7 +706,7 @@ text parse."
 When RESUMING is non-nil, agent-shell restores the session history itself;
 return only the pending flagging note, or nil when there is nothing to send."
   (org-back-to-heading t)
-  (let ((flag-note (agenda-workspace--flagging-note-text)))
+  (let ((flag-note (skill-org-flagging-note t)))
     (if resuming
         (when flag-note
           (format "User message for Org task %s:\n%s" id flag-note))

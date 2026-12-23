@@ -13,7 +13,7 @@
 (require 'seq)
 (require 'subr-x)
 
-(defconst skill-org-api-version 1
+(defconst skill-org-api-version 2
   "Support API level required by self-loading Org facades.
 Raise this level when a facade needs a newer validation or execution contract.")
 
@@ -247,16 +247,20 @@ for the heading format; state and clock log lines are excluded."
                (org-time-string-to-time (plist-get left :timestamp))
                (org-time-string-to-time (plist-get right :timestamp))))))))
 
-(defun skill-org-flagging-note ()
-  "Return the current entry's THEFLAGGINGNOTE value, or nil."
-  (org-entry-get nil "THEFLAGGINGNOTE"))
+(defun skill-org-flagging-note (&optional decode)
+  "Read THEFLAGGINGNOTE, returning its stored value unless DECODE is non-nil.
+With DECODE, restore newlines and return nil for blank notes."
+  (let ((note (org-entry-get nil "THEFLAGGINGNOTE")))
+    (if decode
+        (when (org-string-nw-p note)
+          (string-replace "\\n" "\n" (string-trim note)))
+      note)))
 
 (defun skill-org-set-flagging-note (text)
   "Set the current entry's flagging note to single-line TEXT and add FLAGGED."
   (unless (and (stringp text) (not (string-empty-p (string-trim text))))
     (user-error "Flagging note must be a non-empty string"))
-  (let ((encoded (replace-regexp-in-string
-                  "\n" "\\\\n" (string-trim text))))
+  (let ((encoded (string-replace "\n" "\\n" (string-trim text))))
     (org-entry-put nil "THEFLAGGINGNOTE" encoded)
     (org-toggle-tag "FLAGGED" 'on))
   (skill-org-flagging-note))
