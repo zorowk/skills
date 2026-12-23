@@ -24,7 +24,8 @@ Invoke via `emacsclient --eval` directly (unsandboxed when sandboxed):
   (ai-git-commit-run '(:operation OP ...)))
 ```
 
-Use `'(:operation describe :target OP)` for schemas instead of reading source.
+Use `(:operation describe)` to discover operations and
+`(:operation describe :target OP)` for schemas.
 Report the server unavailable only if an unsandboxed call fails.
 
 Before commit/amend, inspect `context` for the exact intended paths. Use full detail

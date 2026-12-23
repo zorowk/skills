@@ -19,7 +19,8 @@ Invoke via `emacsclient --eval` directly (unsandboxed when sandboxed):
   (org-blog-exporter-run '(:operation OP ...)))
 ```
 
-Use `'(:operation describe :target OP)` for schemas instead of reading source.
+Use `(:operation describe)` to discover operations and
+`(:operation describe :target OP)` for schemas.
 Report the server unavailable only if an unsandboxed call fails.
 
 Treat `publish` (export, commit, and upstream push) as intentional only when the
