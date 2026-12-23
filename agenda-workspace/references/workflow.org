@@ -14,7 +14,7 @@
 - 标题示例：=** TODO [#A] 3856: 解决多屏缩放问题 :BUG:=。
 - 标签：恰好一个 =:BUG:= 或 =:TASK:=。
 - 属性：
-  - =:ID:=（缺失时生成）、=:DIR:=（本地目录，必需）
+  - =:ID:=（无需手填，派发时用 =org-id-get-create= 生成并保存）、=:DIR:=（本地目录，必需）
   - =:AGENT:=（可选，默认 =omp=）
   - =:WORKFLOW:=（可选，命名多阶段模板：=analyze=、=plan=、=verify=）
   - =:AGENT_SESSION:=、=:AGENT_STAGE:=（运行时写入）
@@ -64,7 +64,7 @@
 * 快捷键（=org-agenda-mode=）
 | 键 | 行为 |
 |----+------|
-| =W= | 对当前 TODO 条目启动或恢复 agent-shell（codex 忙时进入队列） |
+| =W= | 在后台启动或恢复当前 TODO 条目的 agent-shell（codex 忙时进入队列） |
 | =C-c C-j= | 打开任务对应的 agent-shell buffer |
 | =C-c C-r= | 回答 DECIDING 任务（多行输入用 =C-q C-j=），追加到 flagging note 并回到 TODO |
 | =K= | 取消当前 WORKING 任务的运行：中断并关闭 agent-shell buffer，转 DECIDING 并写入取消说明 |

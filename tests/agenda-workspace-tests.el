@@ -648,6 +648,18 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
                                                container))))))
       (delete-directory root t))))
 
+(ert-deftest agenda-workspace-branch-prefix-always-follows-task-tag ()
+  (dolist (case '(("BUG" "bug/org-id-1" "bug-org-id-1")
+                  ("TASK" "task/org-id-1" "task-org-id-1")))
+    (let* ((tag (car case))
+           (expected-branch (cadr case))
+           (expected-suffix (caddr case))
+           (identity (agenda-workspace-runner--task-identity
+                      "Task without a number" "org-id-1" (list tag))))
+      (should (equal (plist-get identity :tag) tag))
+      (should (equal (plist-get identity :branch) expected-branch))
+      (should (equal (plist-get identity :suffix) expected-suffix)))))
+
 (ert-deftest agenda-workspace-modeline-counts-active-runtimes ()
   (let ((orig (copy-hash-table agenda-workspace-runner--tasks)))
     (unwind-protect
@@ -793,12 +805,16 @@ VARS is a symbol bound to a plist with :subscriptions, :unsubscribed,
             (put-text-property (point-min) (point-max) 'org-hd-marker marker)
             (goto-char (point-min))
             (agenda-workspace-tests-with-shell-stubs stubs
-              (cl-letf (((symbol-function 'display-buffer)
-                         (lambda (&rest _) nil)))
-                (let ((outcome (agenda-workspace-runner-start-at-point)))
-                  (should (eq (plist-get outcome :status) 'started))
-                  (should (equal (plist-get outcome :id) "agenda-line-task"))
-                  (should (equal (plist-get stubs :launched-cwd) dir))))))
+              (let (displayed)
+                (cl-letf (((symbol-function 'display-buffer)
+                           (lambda (target &rest _) (push target displayed) nil)))
+                  (let ((outcome (agenda-workspace-runner-start-at-point)))
+                    (should (eq (plist-get outcome :status) 'started))
+                    (should (equal (plist-get outcome :id) "agenda-line-task"))
+                    (should (equal (plist-get stubs :launched-cwd) dir)))
+                  (agenda-workspace-tests-fire stubs 'init-finished))
+                (should-not (memq (plist-get stubs :shell-buffer) displayed))
+                (should (plist-get (car (plist-get stubs :prompts)) :no-focus)))))
         (set-marker marker nil)))))
 
 (ert-deftest agenda-workspace-shortcut-rejects-non-todo-state ()

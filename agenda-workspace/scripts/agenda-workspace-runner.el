@@ -209,12 +209,10 @@
 
 (defun agenda-workspace-runner--branch-suffix (tag number id)
   "Return (BRANCH . SUFFIX) for task TAG, NUMBER, and ID."
-  (if number
-      (let ((lower (downcase tag)))
-        (cons (format "%s/%s" lower number)
-              (format "%s-%s" lower number)))
-    (cons (format "task/%s" id)
-          (format "task-%s" id))))
+  (let ((lower (downcase tag))
+        (identifier (or number id)))
+    (cons (format "%s/%s" lower identifier)
+          (format "%s-%s" lower identifier))))
 
 (defun agenda-workspace-runner--worktree-path (dir repository suffix)
   "Return worktree path for REPOSITORY under DIR with SUFFIX.
@@ -289,9 +287,9 @@ create it inside DIR named <repo>-<suffix>."
 
 (defun agenda-workspace-runner--prepare-task ()
   "Validate current TODO heading and return task info."
-  (agenda-workspace--ensure-id)
   (let* ((task (agenda-workspace--snapshot))
-         (id (plist-get task :id))
+         (id (or (plist-get task :id) (agenda-workspace--ensure-id)))
+         (task (plist-put task :id id))
          (session (plist-get task :session)))
     (unless (agenda-workspace--unique-id-at-point)
       (error "Org ID is not unique: %s" id))
@@ -894,11 +892,8 @@ Verify the restored session id in `--on-ready'."
         (agenda-workspace-runner--task-state-changed id state)))))
 
 (defun agenda-workspace-runner-start-at-point ()
-  "Start an agent-shell session for the TODO task at point.
-
-Intended for the `org-agenda-mode` shortcut: dispatch only the current
-entry, pass its content in the initial prompt, and display the newly
-started shell buffer."
+  "Start or resume the TODO task at point without displaying its shell.
+Use `agenda-workspace-runner-open-session' to visit it."
   (interactive)
   (agenda-workspace-runner--load)
   (let* ((marker (agenda-workspace-runner--marker-at-point))
@@ -931,19 +926,11 @@ started shell buffer."
                               title))))
             (user-error "Task %s is %s; only TODO tasks can start agent-shell"
                         title (or state "unmanaged")))
-          (let* ((outcome
-                  (agenda-workspace-runner--dispatch-one marker))
-                 (id (plist-get outcome :id)))
+          (let ((outcome (agenda-workspace-runner--dispatch-one marker)))
             (agenda-workspace-runner--refresh-modeline)
             (pcase (plist-get outcome :status)
               ('started
-               (let* ((runtime (gethash id agenda-workspace-runner--tasks))
-                      (shell (plist-get runtime :buffer)))
-                 (when (and (buffer-live-p shell)
-                            (not (get-buffer-window shell)))
-                   (ignore-errors (display-buffer shell)))
-                 (message "Requested agent-shell for task %s"
-                          title)))
+               (message "Requested background agent-shell for task %s" title))
               ('deciding
                (message "Task %s entered DECIDING: %s" title
                         (or (plist-get outcome :reason) "needs attention")))
